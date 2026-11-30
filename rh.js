@@ -380,9 +380,13 @@ function openPayLink(empId) {
   const r = payrollRows(p.type, date).find((x) => x.emp.id === empId); if (!r) return;
   const nm = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const key = nm(r.emp.name).split(/[^a-z0-9]+/).filter((w) => w.length >= 3).slice(0, 2);
+  // também acha conta lançada só com parte do nome (ex.: "Socorro"), sem contar nomes muito comuns
+  const COMMON = new Set(['maria', 'jose', 'joao', 'ana', 'francisco', 'antonio', 'filho', 'neto', 'junior', 'silva', 'souza', 'sousa', 'santos', 'oliveira', 'lima']);
+  const own = nm(r.emp.name).split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !COMMON.has(w));
+  const anyWord = (sup) => { const ws = nm(sup).split(/[^a-z0-9]+/); return own.some((w) => ws.includes(w)); };
   const near = (b) => Math.abs((Date.parse(b.status === 'paid' ? b.paid_at || b.due_date : b.due_date) - Date.parse(date)) / 864e5) <= 25;
   const cands = state.bills.filter((b) => b.status !== 'cancelled' && !b.payroll_ref && near(b)
-    && (b.employee_id === empId || (key.length && key.every((w) => nm(b.supplier).includes(w)))))
+    && (b.employee_id === empId || (key.length && key.every((w) => nm(b.supplier).includes(w))) || anyWord(b.supplier)))
     .sort((a, b) => Math.abs(Date.parse(a.paid_at || a.due_date) - Date.parse(date)) - Math.abs(Date.parse(b.paid_at || b.due_date) - Date.parse(date)));
   const lbl = { M15: 'dia 15', M30: 'dia 30', W: 'da semana' }[p.type];
   openModal(`<h2>Já paguei — ${esc(r.emp.name)}</h2>
