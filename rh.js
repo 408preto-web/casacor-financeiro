@@ -336,7 +336,7 @@ function rhFolha() {
     ${rows.length ? `<table class="pay-table"><thead><tr><th></th><th>Funcionário</th><th>Salário</th><th>VA + VT</th><th>Ajustes</th><th>A pagar</th></tr></thead><tbody>
       ${rows.map((r) => `<tr class="${r.done ? 'done' : ''}">
         <td>${r.done ? '✅' : `<input type="checkbox" data-payrow="${r.emp.id}" ${r.total > 0 ? 'checked' : ''}>`}</td>
-        <td><b>${esc(r.emp.name)}</b><div class="tx-meta">${esc(r.emp.job_title || '')}${r.emp.pix_key ? ' · Pix' : r.emp.bank_info ? ' · transferência' : ' · <span class="neg">sem Pix/conta</span>'}</div></td>
+        <td><b>${esc(r.emp.name)}</b>${r.done ? '' : `<br><button type="button" class="link-btn small" data-paylink="${r.emp.id}">já paguei como conta comum</button>`}<div class="tx-meta">${esc(r.emp.job_title || '')}${r.emp.pix_key ? ' · Pix' : r.emp.bank_info ? ' · transferência' : ' · <span class="neg">sem Pix/conta</span>'}</div></td>
         <td>${money(r.base)}</td>
         <td>${r.va + r.vt ? `${money(r.va + r.vt)}<div class="tx-meta">${r.days} dia(s)${r.absent ? ` (−${r.absent} falta/atestado)` : ''}${r.va ? ` · VA ${money(r.va)}` : ''}${r.vt ? ` · VT ${money(r.vt)}` : ''}</div>` : '—'}</td>
         <td>${r.events.length ? `<span class="${r.adj >= 0 ? 'pos' : 'neg'}">${r.adj >= 0 ? '+' : '−'} ${money(Math.abs(r.adj))}</span><div class="tx-meta">${r.events.map((x) => `${HR_KINDS[x.kind].label}${Number(x.quantity) ? ` ${String(Number(x.quantity)).replace('.', ',')}${HR_KINDS[x.kind].unit === 'horas' ? 'h' : 'd'}` : ''}`).join(', ')}</div>` : '—'}</td>
@@ -364,6 +364,7 @@ function bindRH(v) {
   $('#payWeek')?.addEventListener('change', (e) => { rhui.pay.week = e.target.value; render(); });
   $('#genPay')?.addEventListener('click', generatePayroll);
   $$('[data-openbill]', v).forEach((b) => b.addEventListener('click', () => openBill(b.dataset.openbill)));
+  $$('[data-paylink]', v).forEach((b) => b.addEventListener('click', () => openPayLink(b.dataset.paylink)));
   // digitou um valor: já marca a pessoa para gerar (e libera o botão)
   const genBtn = () => { const b = $('#genPay', v); if (b) b.disabled = !$$('[data-payrow]:checked', v).length; };
   $$('[data-payval]', v).forEach((inp) => inp.addEventListener('input', () => {
@@ -371,6 +372,34 @@ function bindRH(v) {
   }));
   $$('[data-payrow]', v).forEach((cb) => cb.addEventListener('change', genBtn));
   bindFolhaReport(v);
+}
+
+/** Pagamento feito como conta comum (fora da folha): liga essa conta à folha, para não gerar de novo nem ficar lembrando. */
+function openPayLink(empId) {
+  const p = rhui.pay; const date = payDateFor(p.type, p.month, p.week);
+  const r = payrollRows(p.type, date).find((x) => x.emp.id === empId); if (!r) return;
+  const nm = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const key = nm(r.emp.name).split(/[^a-z0-9]+/).filter((w) => w.length >= 3).slice(0, 2);
+  const near = (b) => Math.abs((Date.parse(b.status === 'paid' ? b.paid_at || b.due_date : b.due_date) - Date.parse(date)) / 864e5) <= 25;
+  const cands = state.bills.filter((b) => b.status !== 'cancelled' && !b.payroll_ref && near(b)
+    && (b.employee_id === empId || (key.length && key.every((w) => nm(b.supplier).includes(w)))))
+    .sort((a, b) => Math.abs(Date.parse(a.paid_at || a.due_date) - Date.parse(date)) - Math.abs(Date.parse(b.paid_at || b.due_date) - Date.parse(date)));
+  const lbl = { M15: 'dia 15', M30: 'dia 30', W: 'da semana' }[p.type];
+  openModal(`<h2>Já paguei — ${esc(r.emp.name)}</h2>
+    <p class="muted" style="margin-top:-6px">Pagamento ${lbl} (${fmtDate(date)}). Escolha a conta que você já lançou para esse pagamento: ela passa a valer como a folha, e o sistema não pede mais para gerar.</p>
+    ${cands.length ? `<div class="kind-pick" style="grid-template-columns:1fr">${cands.map((b, i) => `<label class="kind-card"><input type="radio" name="link_bill" value="${b.id}" ${i === 0 ? 'checked' : ''}><span><b>${esc(b.supplier)} · ${money(b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents)}</b>
+      <small>${esc(b.description || '')}${b.description ? ' · ' : ''}${b.status === 'paid' ? `paga em ${fmtDate(b.paid_at)}` : `a pagar ${fmtDate(b.due_date)}`}${b.created_by_name ? ' · ' + esc(b.created_by_name) : ''}</small></span></label>`).join('')}</div>`
+    : `<p class="gate-msg">Não achei conta lançada no nome de <b>${esc(r.emp.name)}</b> perto de ${fmtDate(date)}. Lance a conta normalmente (ou gere pela folha) e volte aqui.</p>`}
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button>${cands.length ? '<button class="btn primary" value="save">Usar esta conta</button>' : ''}</div>`,
+  async (action, fd) => {
+    const b = cands.find((x) => x.id === fd.get('link_bill')); if (!b) return false;
+    // uma conta cancelada com a mesma referência liberaria duplicidade no banco: tira a referência dela antes
+    for (const old of state.bills.filter((x) => x.status === 'cancelled' && x.payroll_ref === r.ref)) await api.update('bills', `id=eq.${old.id}`, { payroll_ref: '' });
+    const area = pessoalArea();
+    const rows = await api.update('bills', `id=eq.${b.id}`, { payroll_ref: r.ref, employee_id: empId, ...(area && !b.area_id ? { area_id: area.id } : {}) });
+    if (!rows?.length) throw new Error('Não foi possível alterar essa conta (permissão).');
+    toast(`✅ ${r.emp.name}: pagamento ${lbl} ligado à conta já lançada`); await loadAll({ quiet: true }); render();
+  });
 }
 
 async function generatePayroll() {
