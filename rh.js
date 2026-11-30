@@ -402,7 +402,7 @@ function openPayLink(empId, multi = false) {
   const first = (() => { const w = r.emp.name.split(/\s+/); return /^(maria|jose|josé|ana|joao|joão)$/i.test(w[0]) && w.length > 2 ? w.slice(0, w[1].length <= 3 ? 3 : 2).join(' ') : w[0]; })();
   const diffTxt = (c) => { const d = c - r.total; return !d ? '<span class="pos">mesmo valor da folha</span>' : `<span class="muted">${money(Math.abs(d))} ${d > 0 ? 'a mais' : 'a menos'} que a folha</span>`; };
   const card = (b) => `<div class="pl-q">
-      <div class="pl-q-main"><b>${money(amt(b))}</b> · ${b.status === 'paid' ? `paga em <b>${fmtDate(b.paid_at)}</b>` : `a pagar ${fmtDate(b.due_date)}`}
+      <div class="pl-q-main"><span><b>${money(amt(b))}</b> · ${b.status === 'paid' ? `paga em <b>${fmtDate(b.paid_at)}</b>` : `a pagar ${fmtDate(b.due_date)}`}</span>
         <small>${esc(b.supplier)}${b.description ? ' · ' + esc(b.description) : ''}</small><small>${diffTxt(amt(b))}</small></div>
       ${multi ? `<label class="check"><input type="checkbox" name="link_bill" value="${b.id}" data-amt="${amt(b)}"><span>esta</span></label>`
         : `<button type="button" class="btn primary small" data-plpick="${b.id}">✓ Foi esta</button>`}</div>`;
