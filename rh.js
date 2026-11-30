@@ -342,7 +342,7 @@ function rhFolha() {
         <td>${money(r.base)}</td>
         <td>${r.va + r.vt ? `${money(r.va + r.vt)}<div class="tx-meta">${r.days} dia(s)${r.absent ? ` (−${r.absent} falta/atestado)` : ''}${r.va ? ` · VA ${money(r.va)}` : ''}${r.vt ? ` · VT ${money(r.vt)}` : ''}</div>` : '—'}</td>
         <td>${r.events.length ? `<span class="${r.adj >= 0 ? 'pos' : 'neg'}">${r.adj >= 0 ? '+' : '−'} ${money(Math.abs(r.adj))}</span><div class="tx-meta">${r.events.map((x) => `${HR_KINDS[x.kind].label}${Number(x.quantity) ? ` ${String(Number(x.quantity)).replace('.', ',')}${HR_KINDS[x.kind].unit === 'horas' ? 'h' : 'd'}` : ''}`).join(', ')}</div>` : '—'}</td>
-        <td>${r.done ? `<button type="button" class="link-btn" data-openbill="${r.bill.id}">já gerado · ${r.bill.status === 'paid' ? `pago ${fmtDate(r.bill.paid_at)}` : r.bill.approval === 'requested' ? 'aguardando aprovação' : `a pagar ${fmtDate(r.bill.due_date)}`} · ${money(r.paidSum)}${r.linked.length > 1 ? ` (${r.linked.length} contas)` : ''}</button>` : `<input class="pay-input" data-payval="${r.emp.id}" inputmode="decimal" value="${centsToInput(r.total)}">${r.total > 0 ? '' : `<div class="tx-meta neg">${zeroPayReason(r, p.type)}</div>`}`}</td>
+        <td>${r.done ? `<button type="button" class="link-btn" data-openbill="${r.bill.id}">já gerado · ${r.bill.status === 'paid' ? `pago ${fmtDate(r.bill.paid_at)}` : r.bill.approval === 'requested' ? 'aguardando aprovação' : `a pagar ${fmtDate(r.bill.due_date)}`} · ${money(r.paidSum)}${r.linked.length > 1 ? ` (${r.linked.length} contas)` : ''}</button>${r.linked.some((b) => !isFolhaBill(b)) ? `<br><button type="button" class="link-btn small" data-payunlink="${r.emp.id}">desfazer (não foi esta conta)</button>` : ''}` : `<input class="pay-input" data-payval="${r.emp.id}" inputmode="decimal" value="${centsToInput(r.total)}">${r.total > 0 ? '' : `<div class="tx-meta neg">${zeroPayReason(r, p.type)}</div>`}`}</td>
       </tr>`).join('')}</tbody></table>
       <div class="list-total"><span>${pending.length} pagamento(s) a gerar · vencimento ${fmtDate(date)}</span><b>${money(tot)}</b></div>
       <div class="row-actions mt"><button class="btn primary" id="genPay" ${pending.length ? '' : 'disabled'}>Gerar contas a pagar</button></div>
@@ -367,6 +367,7 @@ function bindRH(v) {
   $('#genPay')?.addEventListener('click', generatePayroll);
   $$('[data-openbill]', v).forEach((b) => b.addEventListener('click', () => openBill(b.dataset.openbill)));
   $$('[data-paylink]', v).forEach((b) => b.addEventListener('click', () => openPayLink(b.dataset.paylink)));
+  $$('[data-payunlink]', v).forEach((b) => b.addEventListener('click', () => unlinkPay(b.dataset.payunlink)));
   // digitou um valor: já marca a pessoa para gerar (e libera o botão)
   const genBtn = () => { const b = $('#genPay', v); if (b) b.disabled = !$$('[data-payrow]:checked', v).length; };
   $$('[data-payval]', v).forEach((inp) => inp.addEventListener('input', () => {
@@ -377,55 +378,84 @@ function bindRH(v) {
 }
 
 /** Pagamento feito como conta comum (fora da folha): liga essa conta à folha, para não gerar de novo nem ficar lembrando. */
-function openPayLink(empId) {
+/** Conta criada pela própria folha (e não uma conta comum ligada depois). */
+const isFolhaBill = (b) => /— (1ª parte \(dia 15\)|fechamento \(dia 30\))|^Pagamento semanal \(/.test(b.description || '');
+
+/** Pagamento feito como conta comum (fora da folha): pergunta qual conta foi e liga à folha, para não gerar de novo nem ficar lembrando. */
+function openPayLink(empId, multi = false) {
   const p = rhui.pay; const date = payDateFor(p.type, p.month, p.week);
   const r = payrollRows(p.type, date).find((x) => x.emp.id === empId); if (!r) return;
-  const nm = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const nm = (t) => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const key = nm(r.emp.name).split(/[^a-z0-9]+/).filter((w) => w.length >= 3).slice(0, 2);
   // também acha conta lançada só com parte do nome (ex.: "Socorro"), sem contar nomes muito comuns
   const COMMON = new Set(['maria', 'jose', 'joao', 'ana', 'francisco', 'antonio', 'filho', 'neto', 'junior', 'silva', 'souza', 'sousa', 'santos', 'oliveira', 'lima']);
   const own = nm(r.emp.name).split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !COMMON.has(w));
   const anyWord = (sup) => { const ws = nm(sup).split(/[^a-z0-9]+/); return own.some((w) => ws.includes(w)); };
-  const near = (b) => Math.abs((Date.parse(b.status === 'paid' ? b.paid_at || b.due_date : b.due_date) - Date.parse(date)) / 864e5) <= 25;
+  const when = (b) => (b.status === 'paid' ? b.paid_at || b.due_date : b.due_date);
+  const near = (b) => Math.abs((Date.parse(when(b)) - Date.parse(date)) / 864e5) <= 25;
+  const amt = (b) => (b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents);
+  // pagas primeiro (o mais comum é já ter pago), da mais recente para a mais antiga
   const cands = state.bills.filter((b) => b.status !== 'cancelled' && !b.payroll_ref && near(b)
     && (b.employee_id === empId || (key.length && key.every((w) => nm(b.supplier).includes(w))) || anyWord(b.supplier)))
-    .sort((a, b) => Math.abs(Date.parse(a.paid_at || a.due_date) - Date.parse(date)) - Math.abs(Date.parse(b.paid_at || b.due_date) - Date.parse(date)));
+    .sort((a, b) => (a.status === 'paid' ? 0 : 1) - (b.status === 'paid' ? 0 : 1) || when(b).localeCompare(when(a)));
   const lbl = { M15: 'dia 15', M30: 'dia 30', W: 'da semana' }[p.type];
-  const amt = (b) => (b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents);
-  // já deixa marcadas as contas que fecham o valor da folha: uma conta com o valor exato; senão todas, se a soma bate; senão a mais próxima
-  let pre = cands.filter((b) => amt(b) === r.total).slice(0, 1);
-  if (!pre.length && cands.length > 1 && cands.reduce((s, b) => s + amt(b), 0) === r.total) pre = cands;
-  if (!pre.length && cands.length) pre = [cands.slice().sort((a, b) => Math.abs(amt(a) - r.total) - Math.abs(amt(b) - r.total))[0]];
-  const preIds = new Set(pre.map((b) => b.id));
-  openModal(`<h2>Já paguei — ${esc(r.emp.name)}</h2>
-    <div class="pl-total"><span>Valor da folha (${lbl} · ${fmtDate(date)})</span><b>${money(r.total)}</b>
+  const first = (() => { const w = r.emp.name.split(/\s+/); return /^(maria|jose|josé|ana|joao|joão)$/i.test(w[0]) && w.length > 2 ? w.slice(0, w[1].length <= 3 ? 3 : 2).join(' ') : w[0]; })();
+  const diffTxt = (c) => { const d = c - r.total; return !d ? '<span class="pos">mesmo valor da folha</span>' : `<span class="muted">${money(Math.abs(d))} ${d > 0 ? 'a mais' : 'a menos'} que a folha</span>`; };
+  const card = (b) => `<div class="pl-q">
+      <div class="pl-q-main"><b>${money(amt(b))}</b> · ${b.status === 'paid' ? `paga em <b>${fmtDate(b.paid_at)}</b>` : `a pagar ${fmtDate(b.due_date)}`}
+        <small>${esc(b.supplier)}${b.description ? ' · ' + esc(b.description) : ''}</small><small>${diffTxt(amt(b))}</small></div>
+      ${multi ? `<label class="check"><input type="checkbox" name="link_bill" value="${b.id}" data-amt="${amt(b)}"><span>esta</span></label>`
+        : `<button type="button" class="btn primary small" data-plpick="${b.id}">✓ Foi esta</button>`}</div>`;
+  openModal(`<h2>Você já pagou ${esc(first)}?</h2>
+    <div class="pl-total"><span>Folha ${lbl} de ${esc(r.emp.name)} (${fmtDate(date)})</span><b>${money(r.total)}</b>
       <small>Salário ${money(r.base)}${r.va ? ` + VA ${money(r.va)}` : ''}${r.vt ? ` + VT ${money(r.vt)}` : ''}${r.adj ? ` ${r.adj > 0 ? '+' : '−'} ajustes ${money(Math.abs(r.adj))}` : ''}</small></div>
-    ${cands.length ? `<p class="muted small">Marque a(s) conta(s) que você já lançou para esse pagamento. Se pagou em mais de uma conta (ex.: salário e vale-transporte separados), marque todas.</p>
-      <div class="kind-pick" style="grid-template-columns:1fr">${cands.map((b) => `<label class="kind-card pl-card"><input type="checkbox" name="link_bill" value="${b.id}" data-amt="${amt(b)}" ${preIds.has(b.id) ? 'checked' : ''}><span><b>${esc(b.supplier)} · ${money(amt(b))}</b>
-      <small>${esc(b.description || '')}${b.description ? ' · ' : ''}${b.status === 'paid' ? `paga em ${fmtDate(b.paid_at)}` : `a pagar ${fmtDate(b.due_date)}`}</small></span></label>`).join('')}</div>
-      <div class="pl-sum" id="plSum"></div>`
+    ${cands.length ? `<p style="margin:6px 0 8px"><b>${multi ? `Marque as contas que foram esse pagamento:` : `${esc((state.me?.name || "").split(" ")[0])}, qual destas contas foi o pagamento ${lbl} de ${esc(first)}?`}</b></p>
+      <div class="pl-list">${cands.map(card).join('')}</div>
+      ${multi ? '<div class="pl-sum" id="plSum"></div>' : `<button type="button" class="link-btn small" id="plMulti">Paguei em mais de uma conta (ex.: salário e vale separados)</button>`}`
     : `<p class="gate-msg">Não achei conta lançada no nome de <b>${esc(r.emp.name)}</b> perto de ${fmtDate(date)}. Lance a conta normalmente (ou gere pela folha) e volte aqui.</p>`}
-    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button>${cands.length ? '<button class="btn primary" value="save">Confirmar — já está pago</button>' : ''}</div>`,
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>${multi ? 'Cancelar' : 'Não foi nenhuma'}</button>${multi && cands.length ? '<button class="btn primary" value="save">Confirmar</button>' : ''}</div>`,
   async (action, fd) => {
     const chosen = fd.getAll('link_bill').map((id) => cands.find((x) => x.id === id)).filter(Boolean);
     if (!chosen.length) { toast('Marque pelo menos uma conta'); return false; }
-    // uma conta cancelada com a mesma referência impediria ligar: tira a referência dela antes
-    for (const old of state.bills.filter((x) => x.status === 'cancelled' && (x.payroll_ref === r.ref || String(x.payroll_ref || '').startsWith(r.ref + '#')))) await api.update('bills', `id=eq.${old.id}`, { payroll_ref: '' });
-    const area = pessoalArea();
-    for (let i = 0; i < chosen.length; i++) {
-      const b = chosen[i];
-      const rows = await api.update('bills', `id=eq.${b.id}`, { payroll_ref: i === 0 ? r.ref : `${r.ref}#${i + 1}`, employee_id: empId, ...(area && !b.area_id ? { area_id: area.id } : {}) });
-      if (!rows?.length) throw new Error('Não foi possível alterar essa conta (permissão).');
-    }
-    toast(`✅ ${r.emp.name}: pagamento ${lbl} marcado como já pago (${money(chosen.reduce((s, b) => s + amt(b), 0))})`); await loadAll({ quiet: true }); render();
+    await linkPay(r, chosen, lbl);
   }, () => {
-    const box = $('#plSum', modalForm); if (!box) return;
-    const upd = () => {
-      const sum = $$('[name=link_bill]:checked', modalForm).reduce((s, x) => s + Number(x.dataset.amt), 0); const d = sum - r.total;
-      box.innerHTML = `Marcado: <b>${money(sum)}</b> ${!sum ? '' : !d ? '<span class="pos">✓ fecha com a folha</span>' : `<span class="neg">${d > 0 ? 'a mais' : 'faltando'} ${money(Math.abs(d))}</span>`}`;
-    };
-    $$('[name=link_bill]', modalForm).forEach((x) => x.addEventListener('change', upd)); upd();
+    $$('[data-plpick]', modalForm).forEach((btn) => btn.addEventListener('click', async () => {
+      const b = cands.find((x) => x.id === btn.dataset.plpick); btn.disabled = true;
+      try { await linkPay(r, [b], lbl); modal.close(); } catch (e) { toast(e.message); btn.disabled = false; }
+    }));
+    $('#plMulti', modalForm)?.addEventListener('click', () => { modal.close(); setTimeout(() => openPayLink(empId, true), 0); });
+    const box = $('#plSum', modalForm);
+    if (box) {
+      const upd = () => {
+        const sum = $$('[name=link_bill]:checked', modalForm).reduce((s, x) => s + Number(x.dataset.amt), 0);
+        box.innerHTML = sum ? `Marcado: <b>${money(sum)}</b> · ${diffTxt(sum)}` : '';
+      };
+      $$('[name=link_bill]', modalForm).forEach((x) => x.addEventListener('change', upd)); upd();
+    }
   });
+}
+
+async function linkPay(r, chosen, lbl) {
+  // uma conta cancelada com a mesma referência impediria ligar: tira a referência dela antes
+  for (const old of state.bills.filter((x) => x.status === 'cancelled' && (x.payroll_ref === r.ref || String(x.payroll_ref || '').startsWith(r.ref + '#')))) await api.update('bills', `id=eq.${old.id}`, { payroll_ref: '' });
+  const area = pessoalArea();
+  for (let i = 0; i < chosen.length; i++) {
+    const b = chosen[i];
+    const rows = await api.update('bills', `id=eq.${b.id}`, { payroll_ref: i === 0 ? r.ref : `${r.ref}#${i + 1}`, employee_id: r.emp.id, ...(area && !b.area_id ? { area_id: area.id } : {}) });
+    if (!rows?.length) throw new Error('Não foi possível alterar essa conta (permissão).');
+  }
+  toast(`✅ ${r.emp.name}: pagamento ${lbl} = ${chosen.length > 1 ? chosen.length + ' contas' : 'conta de ' + fmtDate(chosen[0].paid_at || chosen[0].due_date)}`);
+  await loadAll({ quiet: true }); render();
+}
+
+/** Desfaz a ligação de conta(s) comum(ns) com a folha (a conta continua existindo, só deixa de valer como a folha). */
+async function unlinkPay(empId) {
+  const p = rhui.pay; const date = payDateFor(p.type, p.month, p.week);
+  const r = payrollRows(p.type, date).find((x) => x.emp.id === empId); if (!r) return;
+  const list = r.linked.filter((b) => !isFolhaBill(b));
+  if (!confirm(`Desfazer? ${list.length > 1 ? 'Estas contas deixam' : 'Esta conta deixa'} de valer como a folha de ${r.emp.name}:\n\n${list.map((b) => `${money(b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents)} · ${b.status === 'paid' ? 'paga em ' + fmtDate(b.paid_at) : 'a pagar ' + fmtDate(b.due_date)}`).join('\n')}\n\nAs contas continuam lançadas normalmente.`)) return;
+  for (const b of list) await api.update('bills', `id=eq.${b.id}`, { payroll_ref: '' });
+  toast('Desfeito — escolha de novo a conta certa'); await loadAll({ quiet: true }); render();
 }
 
 async function generatePayroll() {

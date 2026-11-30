@@ -828,3 +828,7 @@ button.chip { cursor: pointer; }
 .pl-total small { color: var(--muted); font-size: 12px; }
 .pl-card input:checked + span { border: 2px solid var(--primary); }
 .pl-sum { margin-top: 8px; font-size: 14px; }
+.pl-list { display: grid; gap: 8px; }
+.pl-q { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.pl-q-main { flex: 1; display: grid; gap: 2px; min-width: 0; }
+.pl-q-main small { color: var(--muted); font-size: 12px; }
