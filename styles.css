@@ -823,3 +823,8 @@ button.chip { cursor: pointer; }
 .kind-card small { color: var(--muted); font-size: 12px; }
 .kind-card input:checked + span { border: 2px solid var(--primary); background: color-mix(in srgb, var(--primary) 9%, var(--surface)); }
 @media (max-width: 420px) { .kind-pick { grid-template-columns: 1fr; } }
+.pl-total { display: grid; gap: 2px; padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--primary) 8%, var(--surface)); border: 1px solid var(--border); margin: 4px 0 10px; }
+.pl-total b { font-size: 22px; }
+.pl-total small { color: var(--muted); font-size: 12px; }
+.pl-card input:checked + span { border: 2px solid var(--primary); }
+.pl-sum { margin-top: 8px; font-size: 14px; }
