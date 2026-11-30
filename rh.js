@@ -177,9 +177,12 @@ function payrollRows(type, refDate) {
   // conta já gerada pela folha (uma cancelada não conta: dá para gerar de novo)
   const genBill = (ref) => state.bills.find((b) => b.payroll_ref === ref && b.status !== 'cancelled');
   const genAll = (ref) => state.bills.filter((b) => b.status !== 'cancelled' && (b.payroll_ref === ref || String(b.payroll_ref || '').startsWith(ref + '#')));
+  const pct = (e) => Number(e.first_pay_percent);
+  const hasEvents = (e) => state.hrEvents.some((x) => x.employee_id === e.id && x.date >= from && x.date <= to && toCents(x.amount) !== 0);
+  const notThisDate = (e) => !isWeekly && ((type === 'M30' && pct(e) >= 100 && !hasEvents(e)) || (type === 'M15' && pct(e) <= 0));
   return state.employees
     .filter((e) => (isWeekly ? e.pay_type === 'weekly' : e.pay_type === 'monthly') && e.admission_date <= refDate &&
-      (e.status === 'active' || (e.termination_date && e.termination_date >= from)))
+      (e.status === 'active' || (e.termination_date && e.termination_date >= from)) && !notThisDate(e))
     .map((e) => {
       const salary = empCents(e);
       const firstPart = Math.round((salary * Number(e.first_pay_percent)) / 100);
@@ -566,7 +569,7 @@ function openEmployeeForm(emp) {
         <label class="chip-opt"><input type="radio" name="pay_type" value="monthly" ${e.pay_type === 'monthly' ? 'checked' : ''}><span>Mensalista (dias 15 e 30)</span></label>
         <label class="chip-opt"><input type="radio" name="pay_type" value="weekly" ${e.pay_type === 'weekly' ? 'checked' : ''}><span>Semanalista (obra)</span></label></div></div>
       <label class="field"><span id="salLabel">Salário mensal (R$) *</span><input class="amount-input" name="salary" inputmode="decimal" value="${toCents(e.salary) ? centsToInput(toCents(e.salary)) : ''}" required></label>
-      <label class="field" data-pt="monthly"><span>% pago no dia 15</span><input type="number" name="first_pay_percent" min="0" max="100" step="1" value="${Number(e.first_pay_percent)}"><small class="muted" id="splitHint"></small></label>
+      <label class="field" data-pt="monthly"><span>% pago no dia 15 <small class="muted">(100 = só dia 15 · 0 = só dia 30)</small></span><input type="number" name="first_pay_percent" min="0" max="100" step="1" value="${Number(e.first_pay_percent)}"><small class="muted" id="splitHint"></small></label>
       <label class="field" data-pt="weekly"><span>Dia do pagamento</span><select name="pay_weekday">${WEEKDAYS.map((w, i) => `<option value="${i}" ${Number(e.pay_weekday) === i ? 'selected' : ''}>${w}</option>`).join('')}</select></label>
       ${hasBenefitFields() ? `
       <div class="field full pay-section"><span class="pay-title">🍽️🚌 Vale-alimentação e vale-transporte</span></div>

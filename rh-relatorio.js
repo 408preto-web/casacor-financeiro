@@ -63,6 +63,7 @@ function folhaReportData() {
     for (const e of state.employees.filter((x) => x.pay_type === 'monthly' && x.admission_date <= `${month}-31` && (x.status === 'active' || (x.termination_date || '') >= `${month}-01`))) {
       for (const t of ['M15', 'M30']) {
         const d = payDateFor(t, month);
+        if (!payrollRows(t, d).some((r) => r.emp.id === e.id)) continue; // não recebe nesta data nesta franquia (ex.: 100% no dia 15)
         if (!state.bills.some((b) => b.payroll_ref === `${e.id}:${t}:${d}` && b.status !== 'cancelled')) missing.push(`${e.name} (${t === 'M15' ? 'dia 15' : 'dia 30'})`);
       }
     }

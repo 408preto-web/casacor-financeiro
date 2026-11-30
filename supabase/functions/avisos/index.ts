@@ -59,7 +59,10 @@ function noticesFor(m: any, bills: any[], units: any[], employees: any[], today:
     const day = Number(today.slice(8)); const ym = today.slice(0, 7);
     if (hr && [13, 14, 28, 29].includes(day)) {
       const t = day <= 14 ? 'M15' : 'M30'; const ref = t === 'M15' ? `${ym}-15` : `${ym}-${Math.min(30, new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5)), 0)).getUTCDate())}`;
-      const monthly = employees.filter((e) => (e.unit || 'ce') === u && e.pay_type === 'monthly' && e.status === 'active' && e.admission_date <= ref);
+      // 100% no dia 15 = não recebe no dia 30 nesta franquia (e 0% = não recebe no dia 15)
+      const pct = (e: any) => Number(e.first_pay_percent ?? 50);
+      const monthly = employees.filter((e) => (e.unit || 'ce') === u && e.pay_type === 'monthly' && e.status === 'active' && e.admission_date <= ref
+        && !(t === 'M30' && pct(e) >= 100) && !(t === 'M15' && pct(e) <= 0));
       const done = new Set(bills.filter((b) => (b.payroll_ref || '').endsWith(`:${t}:${ref}`)).map((b) => b.payroll_ref.split(':')[0]));
       const missing = monthly.filter((e) => !done.has(e.id));
       if (missing.length) out.push(`${tag}folha do dia ${t === 'M15' ? '15' : '30'} ainda não gerada (${missing.length} funcionário(s))`);
@@ -92,7 +95,7 @@ Deno.serve(async (req) => {
   const [{ data: subs }, { data: members }, { data: bills }, { data: units }, { data: employees }] = await Promise.all([
     db.from('push_subs').select('*'), db.from('members').select('*'),
     db.from('bills').select('id,unit,status,approval,amount,due_date,payroll_ref,employee_id').neq('status', 'cancelled'),
-    db.from('units').select('*'), db.from('employees').select('id,unit,pay_type,status,admission_date'),
+    db.from('units').select('*'), db.from('employees').select('id,unit,pay_type,status,admission_date,first_pay_percent'),
   ]);
   let sent = 0;
   for (const m of members || []) {
