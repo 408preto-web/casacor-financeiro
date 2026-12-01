@@ -122,17 +122,56 @@ function parsePixGuide(text) {
   const raw = String(text || ''); const t = normR(raw).replace(/[ \t]+/g, ' ');
   const money2c = (v) => Math.round(Number(v.replace(/\./g, '').replace(',', '.')) * 100);
   let cents = 0;
-  const lab = t.match(/(?:valor\s*(?:total|a\s*(?:recolher|pagar)|do\s*documento|da\s*guia|cobrado)?|total\s*a\s*(?:recolher|pagar))\s*:?\s*(?:r\$)?\s*(\d{1,3}(?:\.\d{3})*,\d{2})/);
+  const lab = t.match(/(?:valor\s*(?:total|a\s*(?:recolher|pagar)|do\s*documento|da\s*guia|cobrado)?|total\s*(?:a\s*(?:recolher|pagar)|da\s*guia|fgts|geral))\s*:?\s*(?:r\$)?\s*(\d{1,3}(?:\.\d{3})*,\d{2})/);
   if (lab) cents = money2c(lab[1]);
-  if (!cents) { const all = [...t.matchAll(/r\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})/g)].map((m) => money2c(m[1])); if (all.length) cents = Math.max(...all); }
+  if (!cents) { // o valor que mais se repete na guia (ex.: 449,40 aparece no total, no FGTS mensal e no "valor a recolher")
+    const all = [...t.matchAll(/(?<![\d,.])(\d{1,3}(?:\.\d{3})*,\d{2})(?![\d,])/g)].map((m) => money2c(m[1])).filter((c) => c > 0);
+    const cnt = {}; all.forEach((c) => { cnt[c] = (cnt[c] || 0) + 1; });
+    const best = Object.entries(cnt).sort((x, y) => y[1] - x[1] || Number(y[0]) - Number(x[0]))[0];
+    if (best && best[1] >= 2) cents = Number(best[0]);
+    else { const rs = [...t.matchAll(/r\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})/g)].map((m) => money2c(m[1])); if (rs.length) cents = Math.max(...rs); }
+  }
   const toISO = (d, m, y) => `${y}-${m}-${d}`;
   let due = '';
-  const dl = t.match(/(?:pagar\s*ate|pague\s*ate|vencimento|venc\.?|data\s*limite|valid[oa]\s*ate|data\s*de\s*validade|data\s*para\s*pagamento)\s*:?\s*(\d{2})\/(\d{2})\/(\d{4})/);
-  if (dl) due = toISO(dl[1], dl[2], dl[3]);
-  if (!due) { const fut = [...t.matchAll(/(\d{2})\/(\d{2})\/(\d{4})/g)].map((m) => toISO(m[1], m[2], m[3])).filter((d) => !Number.isNaN(Date.parse(d)) && d >= addDaysISO(todayISO(), -10)).sort(); due = fut[0] || ''; }
+  // data plausível de vencimento; a leitura da foto às vezes troca o ano (ex.: 2026 → 2020): usa o ano atual (ou o próximo)
+  const plaus = (d, m, y) => {
+    if (Number(m) < 1 || Number(m) > 12 || Number(d) < 1 || Number(d) > 31) return '';
+    let iso = toISO(d, m, y); const lo = addDaysISO(todayISO(), -60), hi = addDaysISO(todayISO(), 400);
+    if (iso >= lo && iso <= hi) return iso;
+    if (/^20\d\d$/.test(y)) { const cy = todayISO().slice(0, 4); for (const yy of [cy, String(Number(cy) + 1)]) { iso = toISO(d, m, yy); if (iso >= lo && iso <= hi) return iso; } }
+    return '';
+  };
+  let dueLabeled = false;
+  for (const m of t.matchAll(/(?:pagar\s*(?:este\s*documento\s*)?ate|pague\s*ate|vencimento|venc\.?|data\s*limite|valid[oa]\s*ate|data\s*de\s*validade|data\s*para\s*pagamento)/g)) {
+    const after = t.slice(m.index + m[0].length, m.index + m[0].length + 160);
+    for (const d of after.matchAll(/(?<!\d)(\d{2})\/(\d{2})\/(\d{4})/g)) { const iso = plaus(d[1], d[2], d[3]); if (iso) { due = iso; dueLabeled = true; break; } }
+    if (due) break;
+  }
+  if (!due) { // sem rótulo: a data mais adiante (a de geração/emissão da guia vem antes do vencimento)
+    const skip = new Set([...t.matchAll(/(?:geracao|gerad[ao]|emissao|emitid[ao]|impress[ao])[^\d]{0,40}(\d{2})\/(\d{2})\/(\d{4})/g)].map((m) => toISO(m[1], m[2], m[3])));
+    const fut = [...t.matchAll(/(\d{2})\/(\d{2})\/(\d{4})/g)].map((m) => toISO(m[1], m[2], m[3]))
+      .filter((d) => !Number.isNaN(Date.parse(d)) && !skip.has(d) && d >= addDaysISO(todayISO(), -10) && d <= addDaysISO(todayISO(), 120)).sort();
+    due = fut[fut.length - 1] || '';
+  }
   const payee = /\bfgts\b/.test(t) ? 'FGTS' : /\bdae\b|documento de arrecadacao estadual/.test(t) ? 'DAE' : /\bdarf\b/.test(t) ? 'DARF (Receita Federal)' : /\bgps\b|previdencia social/.test(t) ? 'INSS (GPS)' : /\bdas\b.*simples|simples nacional/.test(t) ? 'DAS (Simples Nacional)' : '';
   const cc = raw.replace(/\s+/g, '').match(/000201\S{40,}?6304[0-9A-Fa-f]{4}/);
-  return { cents, due, payee, copia: cc ? cc[0] : '' };
+  return { cents, due, dueLabeled, payee, copia: cc ? cc[0] : '' };
+}
+
+/** Lê a foto girada 90° para um lado e para o outro; fica com a leitura que tem mais palavras da guia. */
+async function readRotated(file, firstText) {
+  const score = (t) => { const n = normR(t); const g = parsePixGuide(t); return ['pagar', 'valor', 'total', 'vencimento', 'fgts', 'guia', 'recolher', 'pix', 'empregador'].filter((w) => n.includes(w)).length + (g.cents ? 2 : 0) + (g.dueLabeled ? 3 : g.due ? 1 : 0); };
+  let best = firstText, bestScore = score(firstText);
+  const bmp = await createImageBitmap(file); const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  for (const ang of [90, -90]) {
+    const cv = document.createElement('canvas'); cv.width = Math.round(bmp.height * k); cv.height = Math.round(bmp.width * k);
+    const ctx = cv.getContext('2d'); ctx.translate(cv.width / 2, cv.height / 2); ctx.rotate((ang * Math.PI) / 180);
+    ctx.drawImage(bmp, (-bmp.width * k) / 2, (-bmp.height * k) / 2, bmp.width * k, bmp.height * k);
+    const t = await ocrImage(cv).catch(() => ''); const s = score(t);
+    if (s > bestScore) { best = t; bestScore = s; }
+    const g = parsePixGuide(best); if (g.cents && g.due && g.dueLabeled) break;
+  }
+  return best;
 }
 
 /** Preenche o formulário de conta com a guia Pix lida. */
@@ -168,14 +207,18 @@ function bindBoletoScan() {
     let kind = 'boleto';
     try {
       const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
-      const { info, text } = await readBoletoFile(file);
+      let { info, text } = await readBoletoFile(file);
       if (info) {
         const filled = applyBoleto(info, text);
         hint.innerHTML = `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
         return;
       }
-      const q = await qrP; const g = parsePixGuide(text);
-      if (q || g.copia || (g.cents && /\bpix\b/i.test(normR(text)))) {
+      const q = await qrP; let g = parsePixGuide(text);
+      if (/^image\//.test(file.type) && !(g.cents && g.due && g.dueLabeled)) { // foto deitada: gira e lê de novo
+        hint.textContent = '⏳ A foto parece deitada — girando para ler…';
+        const best = await readRotated(file, text); if (best) { text = best; g = parsePixGuide(text); }
+      }
+      if (q || g.copia || (g.cents && (/\bpix\b/.test(normR(text)) || g.payee))) {
         kind = 'pix';
         const filled = applyPixGuide(q, g, text);
         hint.innerHTML = `✅ Guia Pix lida: ${filled.map(esc).join(' · ')}. <b>Confira</b> antes de salvar.${q ? '' : ' (não consegui ler o QR Code — o Pix fica na foto anexada)'}`;
