@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 71; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 72; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos

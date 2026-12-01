@@ -186,8 +186,13 @@ async function analyzeReceipt(files) {
   show(5);
   let info = { text: '', digits: '', amounts: [], dates: [] }; let failed = '';
   try {
-    const text = await readReceipt(file, (p) => { const bar = $('.rc-bar', modalForm); if (bar) bar.style.width = Math.max(8, p) + '%'; });
+    let text = await readReceipt(file, (p) => { const bar = $('.rc-bar', modalForm); if (bar) bar.style.width = Math.max(8, p) + '%'; });
     info = parseReceipt(text);
+    // foto de lado (iPad/celular deitado): sem valor lido → gira e lê de novo
+    if (!info.amounts.length && /^image\//.test(file.type) && typeof readRotated === 'function') {
+      const rt = await readRotated(file, text, (t) => parseReceipt(t).amounts.length > 0);
+      if (rt && rt !== text) { text = rt; info = parseReceipt(text); }
+    }
   } catch (e) { failed = e.message; }
   info.others = await otherUnitReceiptBills();
   if (!modal.open || !$('.rc-loading', modalForm)) return; // cancelou

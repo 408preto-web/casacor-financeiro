@@ -159,8 +159,9 @@ function parsePixGuide(text) {
 }
 
 /** Lê a foto girada 90° para um lado e para o outro; fica com a leitura que tem mais palavras da guia. */
-async function readRotated(file, firstText) {
-  const score = (t) => { const n = normR(t); const g = parsePixGuide(t); return ['pagar', 'valor', 'total', 'vencimento', 'fgts', 'guia', 'recolher', 'pix', 'empregador'].filter((w) => n.includes(w)).length + (g.cents ? 2 : 0) + (g.dueLabeled ? 3 : g.due ? 1 : 0); };
+async function readRotated(file, firstText, good) {
+  file._rotTried = true;
+  const score = (t) => { const n = normR(t); const g = parsePixGuide(t); return ['pagar', 'valor', 'total', 'vencimento', 'fgts', 'guia', 'recolher', 'pix', 'empregador', 'pagamento', 'comprovante', 'transferencia', 'beneficiario'].filter((w) => n.includes(w)).length + (g.cents ? 2 : 0) + (g.dueLabeled ? 3 : g.due ? 1 : 0) + (good && good(t) ? 10 : 0); };
   let best = firstText, bestScore = score(firstText);
   const bmp = await createImageBitmap(file); const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
   for (const ang of [90, -90]) {
@@ -169,7 +170,7 @@ async function readRotated(file, firstText) {
     ctx.drawImage(bmp, (-bmp.width * k) / 2, (-bmp.height * k) / 2, bmp.width * k, bmp.height * k);
     const t = await ocrImage(cv).catch(() => ''); const s = score(t);
     if (s > bestScore) { best = t; bestScore = s; }
-    const g = parsePixGuide(best); if (g.cents && g.due && g.dueLabeled) break;
+    const g = parsePixGuide(best); if ((g.cents && g.due && g.dueLabeled) || (good && good(best))) break;
   }
   return best;
 }
@@ -208,13 +209,19 @@ function bindBoletoScan() {
     try {
       const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
       let { info, text } = await readBoletoFile(file);
+      if (!info && /^image\//.test(file.type) && !parsePixGuide(text).dueLabeled && !findBoletoInText(text)) {
+        // iPad/celular de lado: gira a foto e lê de novo (boleto ou guia)
+        hint.textContent = '⏳ A foto parece deitada — girando para ler…';
+        const rt = await readRotated(file, text, (t) => !!findBoletoInText(t));
+        if (rt && rt !== text) { text = rt; info = findBoletoInText(rt); }
+      }
       if (info) {
         const filled = applyBoleto(info, text);
         hint.innerHTML = `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
         return;
       }
       const q = await qrP; let g = parsePixGuide(text);
-      if (/^image\//.test(file.type) && !(g.cents && g.due && g.dueLabeled)) { // foto deitada: gira e lê de novo
+      if (/^image\//.test(file.type) && !(g.cents && g.due && g.dueLabeled) && !file._rotTried) { // foto deitada: gira e lê de novo
         hint.textContent = '⏳ A foto parece deitada — girando para ler…';
         const best = await readRotated(file, text); if (best) { text = best; g = parsePixGuide(text); }
       }
