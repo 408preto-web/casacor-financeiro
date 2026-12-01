@@ -508,7 +508,7 @@ function openEmployee(id) {
   const exp = experienceDates(e);
   openModal(`
     <div class="detail-head"><div><h2 style="margin:0">${esc(e.name)}</h2><div class="muted">${esc(e.job_title || 'Sem cargo')} · ${esc(a.name)}</div></div>
-      <div class="detail-amount">${money(empCents(e))}<div class="muted small">${e.pay_type === 'weekly' ? `por semana · paga ${WEEKDAYS[e.pay_weekday]}` : `por mês · ${Number(e.first_pay_percent)}% dia 15`}</div></div></div>
+      <div class="detail-amount">${money(empCents(e))}<div class="muted small">${e.pay_type === 'weekly' ? `por semana · paga ${WEEKDAYS[e.pay_weekday]}` : `por mês · ${Number(e.first_pay_percent) >= 100 ? 'tudo no dia 15' : Number(e.first_pay_percent) <= 0 ? 'tudo no dia 30' : `${Number(e.first_pay_percent)}% dia 15 e o resto dia 30`}`}</div></div></div>
     <dl class="detail">
       <dt>Situação</dt><dd>${e.status === 'active' ? 'Ativo' : `Desligado em ${fmtDate(e.termination_date)}`}</dd>
       <dt>Admissão</dt><dd>${fmtDate(e.admission_date)}${exp.length ? ' · ' + exp.map((x) => `${x.label.replace(/ \(.*/, '')}: ${fmtDate(x.date)}`).join(' · ') : ''}</dd>
@@ -569,7 +569,11 @@ function openEmployeeForm(emp) {
         <label class="chip-opt"><input type="radio" name="pay_type" value="monthly" ${e.pay_type === 'monthly' ? 'checked' : ''}><span>Mensalista (dias 15 e 30)</span></label>
         <label class="chip-opt"><input type="radio" name="pay_type" value="weekly" ${e.pay_type === 'weekly' ? 'checked' : ''}><span>Semanalista (obra)</span></label></div></div>
       <label class="field"><span id="salLabel">Salário mensal (R$) *</span><input class="amount-input" name="salary" inputmode="decimal" value="${toCents(e.salary) ? centsToInput(toCents(e.salary)) : ''}" required></label>
-      <label class="field" data-pt="monthly"><span>% pago no dia 15 <small class="muted">(100 = só dia 15 · 0 = só dia 30)</small></span><input type="number" name="first_pay_percent" min="0" max="100" step="1" value="${Number(e.first_pay_percent)}"><small class="muted" id="splitHint"></small></label>
+      <label class="field" data-pt="monthly"><span>Quando recebe (nesta franquia)</span><select name="pay_split">
+        <option value="split" ${Number(e.first_pay_percent) > 0 && Number(e.first_pay_percent) < 100 ? 'selected' : ''}>Dividido: uma parte dia 15 e o resto dia 30</option>
+        <option value="d15" ${Number(e.first_pay_percent) >= 100 ? 'selected' : ''}>Tudo no dia 15</option>
+        <option value="d30" ${Number(e.first_pay_percent) <= 0 ? 'selected' : ''}>Tudo no dia 30</option></select><small class="muted" id="splitHint"></small></label>
+      <label class="field" data-pt="monthly" id="pctWrap"><span>% pago no dia 15</span><input type="number" name="first_pay_percent" min="1" max="99" step="1" value="${Number(e.first_pay_percent) > 0 && Number(e.first_pay_percent) < 100 ? Number(e.first_pay_percent) : 50}"></label>
       <label class="field" data-pt="weekly"><span>Dia do pagamento</span><select name="pay_weekday">${WEEKDAYS.map((w, i) => `<option value="${i}" ${Number(e.pay_weekday) === i ? 'selected' : ''}>${w}</option>`).join('')}</select></label>
       ${hasBenefitFields() ? `
       <div class="field full pay-section"><span class="pay-title">🍽️🚌 Vale-alimentação e vale-transporte</span></div>
@@ -606,7 +610,7 @@ function openEmployeeForm(emp) {
       name: fd.get('name').trim(), cpf: String(fd.get('cpf')).replace(/\D/g, ''), job_title: fd.get('job_title').trim(),
       area_id: fd.get('area_id') ? Number(fd.get('area_id')) : null, phone: fd.get('phone').trim(), birth_date: fd.get('birth_date') || null,
       admission_date: fd.get('admission_date'), experience_days: Number(fd.get('experience_days')), pay_type: fd.get('pay_type'),
-      salary: salary / 100, first_pay_percent: Number(fd.get('first_pay_percent') || 50), pay_weekday: Number(fd.get('pay_weekday') || 5),
+      salary: salary / 100, first_pay_percent: fd.get('pay_split') === 'd15' ? 100 : fd.get('pay_split') === 'd30' ? 0 : Math.min(99, Math.max(1, Number(fd.get('first_pay_percent') || 50))), pay_weekday: Number(fd.get('pay_weekday') || 5),
       ...(hasSettledField() ? { vacation_periods_settled: Number(fd.get('vacation_periods_settled') || 0) } : {}),
       ...(hasBenefitFields() ? { va_daily: parseMoney(fd.get('va_daily')) / 100, vt_daily: parseMoney(fd.get('vt_daily')) / 100, work_days_week: Math.min(7, Math.max(1, Number(fd.get('work_days_week') || 6))) } : {}),
       pix_key: fd.get('pix_key').trim(), bank_info: fd.get('bank_info').trim(), notes: fd.get('notes').trim(),
@@ -633,8 +637,11 @@ function openEmployeeForm(emp) {
       const t = $('[name=pay_type]:checked', modalForm).value;
       $$('[data-pt]', modalForm).forEach((el) => { el.style.display = el.dataset.pt === t ? '' : 'none'; });
       $('#salLabel').textContent = t === 'weekly' ? 'Valor por semana (R$) *' : 'Salário mensal (R$) *';
-      const s = parseMoney($('[name=salary]', modalForm).value); const pct = Number($('[name=first_pay_percent]', modalForm).value || 0);
-      $('#splitHint').textContent = s && t === 'monthly' ? `Dia 15: ${money(Math.round((s * pct) / 100))} · Dia 30: ${money(s - Math.round((s * pct) / 100))}` : '';
+      const split = $('[name=pay_split]', modalForm).value;
+      $('#pctWrap').style.display = t === 'monthly' && split === 'split' ? '' : 'none';
+      const s = parseMoney($('[name=salary]', modalForm).value);
+      const pct = split === 'd15' ? 100 : split === 'd30' ? 0 : Number($('[name=first_pay_percent]', modalForm).value || 0);
+      $('#splitHint').textContent = s && t === 'monthly' ? (split === 'd15' ? `Dia 15: ${money(s)} · dia 30: nada (não aparece na folha do dia 30)` : split === 'd30' ? `Dia 30: ${money(s)} · dia 15: nada (não aparece na folha do dia 15)` : `Dia 15: ${money(Math.round((s * pct) / 100))} · Dia 30: ${money(s - Math.round((s * pct) / 100))}`) : '';
       const bh = $('#benefitHint');
       if (bh) {
         const va = parseMoney($('[name=va_daily]', modalForm).value), vt = parseMoney($('[name=vt_daily]', modalForm).value);
@@ -643,7 +650,7 @@ function openEmployeeForm(emp) {
       }
       const st = $('[name=status]', modalForm); if (st) $('#termWrap2').style.display = st.value === 'terminated' ? '' : 'none';
     };
-    $$('[name=pay_type], [name=status]', modalForm).forEach((x) => x.addEventListener('change', sync));
+    $$('[name=pay_type], [name=status], [name=pay_split]', modalForm).forEach((x) => x.addEventListener('change', sync));
     $$('[name=salary], [name=first_pay_percent], [name=va_daily], [name=vt_daily], [name=work_days_week]', modalForm).forEach((x) => x.addEventListener('input', sync));
     const showFiles = () => { const f = [...$('[name="f_doc"]', modalForm).files].map((x) => x.name); $('#newFiles').textContent = f.length ? `Novos: ${f.join(', ')}` : ''; };
     $('[name="f_doc"]', modalForm).addEventListener('change', showFiles);
