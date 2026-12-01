@@ -77,9 +77,86 @@ function applyBoleto(b, text = '') {
   return filled;
 }
 
+/* ---------- Guia com Pix (ex.: FGTS Digital, DAE, impostos): lê o QR Code e o texto ---------- */
+const JSQR = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+
+/** Lê o "Pix copia e cola" (padrão EMV do Banco Central): chave, valor, nome de quem recebe. */
+function parsePixPayload(p) {
+  const s = String(p || '').trim(); if (!/^000201/.test(s)) return null;
+  const tlv = (str) => { const o = {}; let i = 0; while (i + 4 <= str.length) { const id = str.slice(i, i + 2), n = Number(str.slice(i + 2, i + 4)); if (Number.isNaN(n)) break; o[id] = str.slice(i + 4, i + 4 + n); i += 4 + n; } return o; };
+  const t = tlv(s); const acc = t['26'] ? tlv(t['26']) : {};
+  return { payload: s, key: acc['01'] || '', url: acc['25'] || '', cents: t['54'] ? Math.round(Number(t['54']) * 100) : 0, name: (t['59'] || '').trim(), city: (t['60'] || '').trim() };
+}
+
+/** Imagem (ou 1ª página do PDF) num canvas, para procurar o QR Code. */
+async function fileToCanvas(file) {
+  if (/pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
+    await loadScriptOnce(PDFJS + 'pdf.min.js'); pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
+    const doc = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const page = await doc.getPage(1); const vp = page.getViewport({ scale: 2.5 });
+    const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
+    await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise; return cv;
+  }
+  const bmp = await createImageBitmap(file); const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height); return cv;
+}
+
+async function readQrPix(file) {
+  const cv = await fileToCanvas(file);
+  if ('BarcodeDetector' in window) {
+    try { const codes = await new BarcodeDetector({ formats: ['qr_code'] }).detect(cv); const hit = codes.map((c) => parsePixPayload(c.rawValue)).find(Boolean); if (hit) return hit; } catch { /* usa o leitor abaixo */ }
+  }
+  await loadScriptOnce(JSQR);
+  for (const k of [1, 0.6, 0.35]) { // tenta em tamanhos diferentes (foto grande / QR pequeno)
+    const c2 = document.createElement('canvas'); c2.width = Math.round(cv.width * k); c2.height = Math.round(cv.height * k);
+    const ctx = c2.getContext('2d'); ctx.drawImage(cv, 0, 0, c2.width, c2.height);
+    const r = jsQR(ctx.getImageData(0, 0, c2.width, c2.height).data, c2.width, c2.height);
+    const hit = r && parsePixPayload(r.data); if (hit) return hit;
+  }
+  return null;
+}
+
+/** Do texto da guia: valor, vencimento e quem recebe (FGTS, DAE, Receita…). Também acha o "copia e cola" impresso. */
+function parsePixGuide(text) {
+  const raw = String(text || ''); const t = normR(raw).replace(/[ \t]+/g, ' ');
+  const money2c = (v) => Math.round(Number(v.replace(/\./g, '').replace(',', '.')) * 100);
+  let cents = 0;
+  const lab = t.match(/(?:valor\s*(?:total|a\s*(?:recolher|pagar)|do\s*documento|da\s*guia|cobrado)?|total\s*a\s*(?:recolher|pagar))\s*:?\s*(?:r\$)?\s*(\d{1,3}(?:\.\d{3})*,\d{2})/);
+  if (lab) cents = money2c(lab[1]);
+  if (!cents) { const all = [...t.matchAll(/r\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})/g)].map((m) => money2c(m[1])); if (all.length) cents = Math.max(...all); }
+  const toISO = (d, m, y) => `${y}-${m}-${d}`;
+  let due = '';
+  const dl = t.match(/(?:pagar\s*ate|pague\s*ate|vencimento|venc\.?|data\s*limite|valid[oa]\s*ate|data\s*de\s*validade|data\s*para\s*pagamento)\s*:?\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (dl) due = toISO(dl[1], dl[2], dl[3]);
+  if (!due) { const fut = [...t.matchAll(/(\d{2})\/(\d{2})\/(\d{4})/g)].map((m) => toISO(m[1], m[2], m[3])).filter((d) => !Number.isNaN(Date.parse(d)) && d >= addDaysISO(todayISO(), -10)).sort(); due = fut[0] || ''; }
+  const payee = /\bfgts\b/.test(t) ? 'FGTS' : /\bdae\b|documento de arrecadacao estadual/.test(t) ? 'DAE' : /\bdarf\b/.test(t) ? 'DARF (Receita Federal)' : /\bgps\b|previdencia social/.test(t) ? 'INSS (GPS)' : /\bdas\b.*simples|simples nacional/.test(t) ? 'DAS (Simples Nacional)' : '';
+  const cc = raw.replace(/\s+/g, '').match(/000201\S{40,}?6304[0-9A-Fa-f]{4}/);
+  return { cents, due, payee, copia: cc ? cc[0] : '' };
+}
+
+/** Preenche o formulário de conta com a guia Pix lida. */
+function applyPixGuide(q, g, text) {
+  const f = modalForm; const filled = [];
+  const radio = $('[name="method"][value="pix"]', f); if (radio && !radio.checked) { radio.checked = true; radio.dispatchEvent(new Event('change', { bubbles: true })); }
+  const payload = q?.payload || g.copia; const key = q?.key || '';
+  const pk = $('[name="pix_key"]', f); if (pk && (key || payload)) { pk.value = key || payload; filled.push(key ? 'chave Pix' : 'Pix copia e cola'); }
+  const cents = q?.cents || g.cents;
+  if (cents > 0) { const a = $('[name="amount"]', f); a.value = centsToInput(cents); a.dispatchEvent(new Event('input', { bubbles: true })); filled.push(`valor ${money(cents)}`); }
+  if (g.due) {
+    const c = $('[name="term"][value="custom"]', f); if (c) c.checked = true;
+    const due = $('[name="due_date"]', f); if (due) { due.value = g.due; due.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`vencimento ${fmtDate(g.due)}`); }
+  }
+  const sup = $('[name="supplier"]', f); const who = g.payee || q?.name || (text ? extractPayee(text) : '');
+  if (sup && !sup.value && who) { sup.value = who; sup.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`quem recebe ${who}`); }
+  // o copia e cola completo vai nas observações, para copiar na hora de pagar
+  if (payload && key) { const n = $('[name="notes"]', f); if (n && !n.value.includes(payload)) n.value = (n.value ? n.value + '\n' : '') + 'Pix copia e cola: ' + payload; }
+  return filled;
+}
+
 function boletoScanField() {
-  return `<div class="field full bol-scan"><button type="button" class="btn" id="bolScan">📷 Ler boleto (foto ou PDF)</button><input type="file" id="bolFile" accept="image/*,application/pdf" hidden>
-    <small class="calc-hint" id="bolHint">Preenche valor, vencimento e código. Também dá para colar o código no campo "Código do boleto".</small></div>`;
+  return `<div class="field full bol-scan"><button type="button" class="btn" id="bolScan">📷 Ler boleto ou Pix (foto ou PDF)</button><input type="file" id="bolFile" accept="image/*,application/pdf" hidden>
+    <small class="calc-hint" id="bolHint">Boleto ou guia com QR Code Pix (ex.: FGTS): preenche valor, vencimento, quem recebe e o código/Pix. A foto já fica anexada.</small></div>`;
 }
 function bindBoletoScan() {
   const btn = $('#bolScan', modalForm); if (!btn) return;
@@ -87,15 +164,26 @@ function bindBoletoScan() {
   btn.addEventListener('click', () => $('#bolFile', modalForm).click());
   $('#bolFile', modalForm).addEventListener('change', async (e) => {
     const file = e.target.files[0]; if (!file) return;
-    btn.disabled = true; btn.textContent = '⏳ Lendo o boleto…';
+    btn.disabled = true; btn.textContent = '⏳ Lendo…';
+    let kind = 'boleto';
     try {
-      modalForm._addPending?.(file, 'boleto'); // a foto do boleto já fica anexada à conta
+      const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
       const { info, text } = await readBoletoFile(file);
-      if (!info) { hint.innerHTML = '⚠️ Não consegui achar o código desse boleto. Tente uma foto mais nítida, o PDF, ou cole o código.'; return; }
-      const filled = applyBoleto(info, text);
-      hint.innerHTML = `✅ Lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
+      if (info) {
+        const filled = applyBoleto(info, text);
+        hint.innerHTML = `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
+        return;
+      }
+      const q = await qrP; const g = parsePixGuide(text);
+      if (q || g.copia || (g.cents && /\bpix\b/i.test(normR(text)))) {
+        kind = 'pix';
+        const filled = applyPixGuide(q, g, text);
+        hint.innerHTML = `✅ Guia Pix lida: ${filled.map(esc).join(' · ')}. <b>Confira</b> antes de salvar.${q ? '' : ' (não consegui ler o QR Code — o Pix fica na foto anexada)'}`;
+        return;
+      }
+      hint.innerHTML = '⚠️ Não achei código de boleto nem QR Code Pix. Tente uma foto mais nítida, o PDF, ou cole o código.';
     } catch (err) { hint.textContent = '⚠️ ' + err.message; }
-    finally { btn.disabled = false; btn.textContent = '📷 Ler boleto (foto ou PDF)'; e.target.value = ''; }
+    finally { modalForm._addPending?.(file, kind); btn.disabled = false; btn.textContent = '📷 Ler boleto ou Pix (foto ou PDF)'; e.target.value = ''; }
   });
   // código colado ou digitado
   const code = $('[name="boleto_code"]', modalForm);
