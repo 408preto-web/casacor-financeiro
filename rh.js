@@ -699,7 +699,7 @@ function openEmployeeForm(emp) {
       if (bh) {
         const va = parseMoney($('[name=va_daily]', modalForm).value), vt = parseMoney($('[name=vt_daily]', modalForm).value);
         const d = t === 'weekly' ? Number($('[name=work_days_week]', modalForm).value || 6) : 15;
-        bh.innerHTML = va || vt ? `Por ${t === 'weekly' ? `semana (${d} dias)` : 'quinzena (15 dias), no dia 15 e no dia 30'}: ${va ? `VA <b>${money(va * d)}</b>` : ''}${va && vt ? ' + ' : ''}${vt ? `VT <b>${money(vt * d)}</b>` : ''} · faltas e atestados descontam os dias.` : 'Deixe em branco se não recebe.';
+        bh.innerHTML = va || vt ? `Por ${t === 'weekly' ? `semana (${d} dias)` : 'quinzena (15 dias), no dia 15 e no dia 30'}: ${va ? `VA <b>${money(va * d)}</b>` : ''}${va && vt ? ' + ' : ''}${vt ? `VT <b>${money(vt * d)}</b>` : ''} · faltas e atestados descontam os dias. <b>Os dias de cada pagamento (ex.: 12, 13, 14) você ajusta em RH → Folha.</b>` : 'Deixe em branco se não recebe.';
       }
       const st = $('[name=status]', modalForm); if (st) $('#termWrap2').style.display = st.value === 'terminated' ? '' : 'none';
     };
