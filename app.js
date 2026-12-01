@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 65; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 66; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -1076,6 +1076,7 @@ function openBillForm(bill, defaults = {}) {
       <label class="field full"><span>Descrição ${catsOn() ? '(detalhe, opcional)' : '(o que está pagando)'}</span><input name="description" value="${esc(b.description)}" placeholder="Ex.: convites da abertura, tinta do ambiente 3, salário de março…"></label>
       ${billItemsField(b.items || [])}
       <label class="field"><span>Valor (R$) *</span><input class="amount-input" name="amount" inputmode="decimal" placeholder="0,00" value="${b.cents ? centsToInput(b.cents) : ''}" required autocomplete="off"></label>
+      ${isEdit && bill.status === 'paid' && isPayer() ? `<label class="field"><span>Valor pago (R$) <small class="muted">— o que aparece nas listas e relatórios</small></span><input class="amount-input" name="paid_amount" inputmode="decimal" value="${centsToInput(bill.paidCents ?? bill.cents)}" autocomplete="off"></label>` : ''}
       <label class="field"><span>Data da compra</span><input type="date" name="purchase_date" value="${b.purchase_date}" required></label>
       <label class="field"><span>Edição</span><input name="edition" value="${esc(b.edition)}" inputmode="numeric" placeholder="Ex.: 2027"></label>
       <div class="field full"><span>Forma de pagamento *</span>
@@ -1150,10 +1151,15 @@ function openBillForm(bill, defaults = {}) {
     if (isEdit) {
       const removed = (bill.attachments || []).filter((a) => !attachments.some((x) => x.path === a.path)).map((a) => a.path);
       // conta já paga: se o valor da conta mudou (ex.: corrigido com juros) e o valor pago ficou o antigo, oferece atualizar o pago também
+      // conta já paga: o "Valor pago" (com juros/multa ou desconto) é o que aparece nas listas e relatórios
       const extra = {};
-      if (bill.status === 'paid' && isPayer() && bill.paidCents != null && bill.paidCents !== cents && (cents !== bill.cents || bill.paidCents < cents)
-          && confirm(`Esta conta já está paga com ${money(bill.paidCents)}.\n\nO valor da conta agora é ${money(cents)}.\n\nToque OK para registrar ${money(cents)} como o valor pago (ex.: pago com juros/multa).\nToque Cancelar para manter o valor pago em ${money(bill.paidCents)}.`)) {
-        extra.paid_amount = cents / 100;
+      if (bill.status === 'paid' && isPayer() && fd.get('paid_amount') != null) {
+        let paid = parseMoney(fd.get('paid_amount'));
+        const oldPaid = bill.paidCents ?? bill.cents;
+        // corrigiu só o valor da conta e deixou o pago antigo? pergunta se o pago também muda
+        if (paid === oldPaid && cents !== bill.cents && paid !== cents
+            && confirm(`O valor da conta mudou para ${money(cents)}, mas o valor pago está ${money(paid)}.\n\nToque OK para usar ${money(cents)} também como valor pago.\nToque Cancelar para manter ${money(paid)}.`)) paid = cents;
+        if (paid > 0 && paid !== bill.paidCents) extra.paid_amount = paid / 100;
       }
       const rows = await api.update('bills', `id=eq.${id}`, { ...base, amount: cents / 100, due_date: due, attachments, ...extra });
       if (!rows?.length) throw new Error('Você não tem permissão para alterar esta conta.');
