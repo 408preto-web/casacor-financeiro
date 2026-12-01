@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 68; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 69; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -1028,7 +1028,7 @@ async function uploadFiles(fileList, folder, kind, bucket = 'anexos') {
   }
   return out;
 }
-const KIND_LABEL = { nf: 'Nota fiscal', boleto: 'Boleto', comprovante: 'Comprovante', outro: 'Anexo' };
+const KIND_LABEL = { nf: 'Nota fiscal', boleto: 'Boleto', pix: 'QR Code Pix', comprovante: 'Comprovante', outro: 'Anexo' };
 function attachmentList(atts, removable = false) {
   if (!atts.length) return '<div class="muted small">Nenhum anexo.</div>';
   return `<ul class="att-list">${atts.map((a, i) => `<li><button type="button" class="att" data-open="${esc(a.path)}" data-bucket="${esc(a.bucket || 'anexos')}">${/pdf/.test(a.type) ? '📄' : '🖼️'} <b>${KIND_LABEL[a.kind] || 'Anexo'}</b> <span class="muted">${esc(a.name)}</span></button>
@@ -1100,9 +1100,11 @@ function openBillForm(bill, defaults = {}) {
         <div class="row-actions">
           <label class="btn small file-btn">📄 Nota fiscal<input type="file" name="f_nf" accept="image/*,application/pdf" multiple hidden></label>
           <label class="btn small file-btn">🧾 Boleto<input type="file" name="f_boleto" accept="image/*,application/pdf" multiple hidden></label>
+          <label class="btn small file-btn">🔳 QR Code Pix<input type="file" name="f_pix" accept="image/*,application/pdf" multiple hidden></label>
           <label class="btn small file-btn">📎 Outro<input type="file" name="f_outro" accept="image/*,application/pdf" multiple hidden></label>
         </div>
-        <small class="muted" id="newFiles"></small>
+        <small class="muted">Pode anexar quantas fotos quiser: toque de novo no botão para juntar mais uma.</small>
+        <ul class="pend-files" id="newFiles"></ul>
       </div>
     </div>
     <div class="modal-actions">
@@ -1143,8 +1145,9 @@ function openBillForm(bill, defaults = {}) {
     const groupId = n > 1 ? uuid() : null;
     const folder = groupId || id;
     const newAtts = [];
-    for (const kind of ['nf', 'boleto', 'outro']) {
-      const files = $(`[name="f_${kind}"]`, modalForm).files;
+    const pend = modalForm._pend || [];
+    for (const kind of ['nf', 'boleto', 'pix', 'outro']) {
+      const files = pend.filter((p) => p.kind === kind).map((p) => p.file);
       if (files.length) newAtts.push(...await uploadFiles(files, folder, kind));
     }
     const attachments = [...atts, ...newAtts];
@@ -1237,11 +1240,17 @@ function openBillForm(bill, defaults = {}) {
     bindBoletoScan(); // ler boleto por foto/PDF/código (boleto.js)
     // Data digitada à mão → prazo "Outra data"
     $('[name="due_date"]', modalForm).addEventListener('change', () => { const c = $('[name="term"][value="custom"]', modalForm); if (c) c.checked = true; sync(); });
+    // anexos novos vão se juntando (cada toque no botão acrescenta; a foto lida do boleto entra junto)
+    const pend = modalForm._pend = [];
     const showFiles = () => {
-      const names = $$('input[type=file]', modalForm).flatMap((i) => [...i.files].map((f) => f.name));
-      $('#newFiles').textContent = names.length ? `Novos: ${names.join(', ')}` : '';
+      const box = $('#newFiles', modalForm);
+      box.innerHTML = pend.map((p, i) => `<li><span>${{ nf: '📄', boleto: '🧾', pix: '🔳', outro: '📎' }[p.kind] || '📎'} ${esc(KIND_LABEL[p.kind] || 'Anexo')} · <span class="muted">${esc(p.file.name)}</span></span><button type="button" class="link-btn" data-pendrm="${i}">remover</button></li>`).join('');
+      $$('[data-pendrm]', box).forEach((b) => b.addEventListener('click', () => { pend.splice(Number(b.dataset.pendrm), 1); showFiles(); }));
     };
-    $$('input[type=file]', modalForm).forEach((i) => i.addEventListener('change', showFiles));
+    modalForm._addPending = (file, kind) => { if (!pend.some((p) => p.file === file)) { pend.push({ file, kind }); showFiles(); } };
+    $$('input[type=file][name^="f_"]', modalForm).forEach((i) => i.addEventListener('change', () => {
+      const kind = i.name.slice(2); [...i.files].forEach((f) => pend.push({ file: f, kind })); i.value = ''; showFiles();
+    }));
     const bindRm = () => {
       bindAttachments($('#attBox'));
       $$('[data-rmatt]', modalForm).forEach((x) => x.addEventListener('click', () => { atts.splice(Number(x.dataset.rmatt), 1); $('#attBox').innerHTML = attachmentList(atts, true); bindRm(); }));

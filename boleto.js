@@ -89,6 +89,7 @@ function bindBoletoScan() {
     const file = e.target.files[0]; if (!file) return;
     btn.disabled = true; btn.textContent = '⏳ Lendo o boleto…';
     try {
+      modalForm._addPending?.(file, 'boleto'); // a foto do boleto já fica anexada à conta
       const { info, text } = await readBoletoFile(file);
       if (!info) { hint.innerHTML = '⚠️ Não consegui achar o código desse boleto. Tente uma foto mais nítida, o PDF, ou cole o código.'; return; }
       const filled = applyBoleto(info, text);
