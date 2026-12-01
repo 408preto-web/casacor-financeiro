@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 64; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 65; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -1149,7 +1149,13 @@ function openBillForm(bill, defaults = {}) {
     const attachments = [...atts, ...newAtts];
     if (isEdit) {
       const removed = (bill.attachments || []).filter((a) => !attachments.some((x) => x.path === a.path)).map((a) => a.path);
-      const rows = await api.update('bills', `id=eq.${id}`, { ...base, amount: cents / 100, due_date: due, attachments });
+      // conta já paga: se o valor da conta mudou (ex.: corrigido com juros) e o valor pago ficou o antigo, oferece atualizar o pago também
+      const extra = {};
+      if (bill.status === 'paid' && isPayer() && bill.paidCents != null && bill.paidCents !== cents && (cents !== bill.cents || bill.paidCents < cents)
+          && confirm(`Esta conta já está paga com ${money(bill.paidCents)}.\n\nO valor da conta agora é ${money(cents)}.\n\nToque OK para registrar ${money(cents)} como o valor pago (ex.: pago com juros/multa).\nToque Cancelar para manter o valor pago em ${money(bill.paidCents)}.`)) {
+        extra.paid_amount = cents / 100;
+      }
+      const rows = await api.update('bills', `id=eq.${id}`, { ...base, amount: cents / 100, due_date: due, attachments, ...extra });
       if (!rows?.length) throw new Error('Você não tem permissão para alterar esta conta.');
       api.deleteFiles(removed.filter((p) => !state.bills.some((x) => x.id !== id && x.attachments.some((a) => a.path === p))));
       toast('Conta atualizada');
