@@ -51,3 +51,8 @@ create policy "contas: editar" on public.bills for update
   using (public.is_member() and public.has_unit(unit) and (employee_id is null or public.is_hr())
          and (public.my_role() <> 'member' or created_by = auth.uid()))
   with check (public.is_member() and public.has_unit(unit) and (employee_id is null or public.is_hr()));
+
+-- Anexos (boletos, notas, comprovantes): todos da equipe veem; só quem paga (Pagador/Administrador) apaga arquivo
+drop policy if exists "anexos: apagar" on storage.objects;
+create policy "anexos: apagar" on storage.objects for delete to authenticated
+  using (bucket_id = 'anexos' and public.is_payer());
