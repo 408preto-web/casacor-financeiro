@@ -275,6 +275,7 @@ function rhFuncionarios() {
   <div class="card mt">
     <div class="card-head"><h2>Funcionários</h2>
       <div class="row-actions"><label class="check"><input type="checkbox" id="showTerm" ${rhui.showTerminated ? 'checked' : ''}><span>mostrar desligados</span></label>
+      ${typeof unitsOn === 'function' && unitsOn() && myUnits().length > 1 ? '<button class="btn small" id="importEmp">📥 Trazer de outra franquia</button>' : ''}
       <button class="btn small primary" id="newEmp">+ Novo funcionário</button></div></div>
     ${list.length ? `<ul class="tx-list">${list.map(empRow).join('')}</ul>` : '<div class="empty small">Nenhum funcionário cadastrado. Toque em “+ Novo funcionário”.</div>'}
   </div>`;
@@ -360,6 +361,7 @@ function bindRH(v) {
   $$('[data-emp]', v).forEach((el) => el.addEventListener('click', () => openEmployee(el.dataset.emp)));
   $$('[data-ev]', v).forEach((el) => el.addEventListener('click', () => openEventForm(state.hrEvents.find((x) => x.id === el.dataset.ev))));
   $('#newEmp')?.addEventListener('click', () => openEmployeeForm());
+  $('#importEmp')?.addEventListener('click', openImportEmployees);
   $('#showTerm')?.addEventListener('change', (e) => { rhui.showTerminated = e.target.checked; render(); });
   $('#newEv')?.addEventListener('click', () => openEventForm(null, { employee_id: rhui.evEmp }));
   $('#evEmp')?.addEventListener('change', (e) => { rhui.evEmp = e.target.value; render(); });
@@ -459,6 +461,45 @@ async function unlinkPay(empId) {
   if (!confirm(`Desfazer? ${list.length > 1 ? 'Estas contas deixam' : 'Esta conta deixa'} de valer como a folha de ${r.emp.name}:\n\n${list.map((b) => `${money(b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents)} · ${b.status === 'paid' ? 'paga em ' + fmtDate(b.paid_at) : 'a pagar ' + fmtDate(b.due_date)}`).join('\n')}\n\nAs contas continuam lançadas normalmente.`)) return;
   for (const b of list) await api.update('bills', `id=eq.${b.id}`, { payroll_ref: '' });
   toast('Desfeito — escolha de novo a conta certa'); await loadAll({ quiet: true }); render();
+}
+
+/** Copia funcionários de outra franquia para a franquia aberta (ex.: equipe do Ceará que vai trabalhar no Piauí).
+ *  Cria um cadastro novo aqui (salário, Pix, documentos…); o cadastro de lá continua igual. */
+async function openImportEmployees() {
+  const others = myUnits().filter((u) => u.code !== state.unit);
+  const nm = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const cpfD = (c) => String(c || '').replace(/\D/g, '');
+  const here = state.employees.filter((e) => e.status === 'active');
+  const already = (e) => here.some((h) => (cpfD(e.cpf) && cpfD(h.cpf) === cpfD(e.cpf)) || nm(h.name) === nm(e.name));
+  let src = [];
+  try {
+    for (const u of others) src.push(...(await api.select('employees', `select=*&unit=eq.${u.code}&status=eq.active&order=name`)).map((e) => ({ ...e, _from: u })));
+    var srcAreas = {}; for (const u of others) srcAreas[u.code] = await api.select('areas', `select=id,name&unit=eq.${u.code}`);
+  } catch (e) { toast(e.message); return; }
+  if (!src.length) { toast('Não há funcionários ativos nas outras franquias.'); return; }
+  const areaName = (e) => (srcAreas[e.unit] || []).find((a) => a.id === e.area_id)?.name || '';
+  const pay = (e) => (e.pay_type === 'weekly' ? `semanal · ${money(empCents(e))}` : `mensal · ${money(empCents(e))} · ${Number(e.first_pay_percent) >= 100 ? 'tudo dia 15' : Number(e.first_pay_percent) <= 0 ? 'tudo dia 30' : 'dividido'}`);
+  openModal(`<h2>📥 Trazer funcionários para ${esc(unitName())}</h2>
+    <p class="muted" style="margin-top:-6px">Marque quem vai trabalhar aqui. Cria um cadastro em <b>${esc(unitName())}</b> com os mesmos dados (salário, Pix, documentos…). O cadastro na outra franquia continua igual — depois você ajusta salário e "Quando recebe" em cada uma.</p>
+    <label class="check" style="margin:6px 0"><input type="checkbox" id="impAll"><span><b>Marcar todos</b></span></label>
+    <ul class="tx-list imp-list">${src.map((e) => `<li><label class="check">${already(e) ? '<span class="badge">já está aqui</span>' : `<input type="checkbox" name="imp" value="${e.id}">`}
+      <span><b>${esc(e.name)}</b> <span class="muted small">· ${esc(e._from.name)} · ${esc(e.job_title || 'sem cargo')}${areaName(e) ? ' · ' + esc(areaName(e)) : ''} · ${pay(e)}</span></span></label></li>`).join('')}</ul>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Trazer marcados</button></div>`,
+  async (action, fd) => {
+    const ids = fd.getAll('imp'); if (!ids.length) { toast('Marque pelo menos um funcionário'); return false; }
+    const skip = new Set(['id', 'created_at', 'updated_at', 'unit', '_from']);
+    const rows = src.filter((e) => ids.includes(e.id)).map((e) => {
+      const r = {}; for (const [k, v] of Object.entries(e)) if (!skip.has(k)) r[k] = v;
+      // área: a de mesmo nome aqui; senão Pessoal; senão sem área
+      const an = nm(areaName(e)); const a = state.areas.find((x) => nm(x.name) === an) || pessoalArea();
+      r.area_id = a?.id || null;
+      return r;
+    });
+    await api.insert('employees', rows);
+    toast(`✅ ${rows.length} funcionário(s) trazido(s) para ${unitName()}`); await loadAll({ quiet: true }); render();
+  }, () => {
+    $('#impAll', modalForm).addEventListener('change', (ev) => $$('[name=imp]', modalForm).forEach((c) => { c.checked = ev.target.checked; }));
+  });
 }
 
 async function generatePayroll() {
