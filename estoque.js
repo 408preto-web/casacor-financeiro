@@ -53,6 +53,7 @@ function stockIncoming() {
   const inc = {};
   for (const b of state.bills || []) {
     if (b.status !== 'pending' || b.approval === 'requested' || b.approval === 'rejected' || !Array.isArray(b.items)) continue;
+    if (b.method === 'cartao') continue; // compra no cartão já entrou no estoque (o material chegou; a fatura é paga depois)
     for (const x of b.items) if (x.item_id && Number(x.qty) > 0) (inc[x.item_id] ||= []).push({ qty: Number(x.qty), bill: b });
   }
   return inc;
@@ -78,7 +79,7 @@ function renderEstoque() {
       <button class="btn" id="stXls">📊 Planilha</button></div>
     <div class="filters" style="margin-top:10px"><input id="stQ" placeholder="Procurar item (ex.: cabo, cimento)" value="${esc(sui.q)}" autocomplete="off">
       <select id="stGrp"><option value="">Todos os grupos</option>${groups.map((g) => `<option ${sui.grp === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select></div>
-    <p class="muted small" style="margin:0">Compra lançada com itens entra aqui sozinha quando a conta é paga. Enquanto não paga, aparece como <b>a chegar</b>.</p></div>
+    <p class="muted small" style="margin:0">Compra lançada com itens entra aqui sozinha: <b>no cartão, na hora</b>; nas outras formas, quando a conta é paga (antes disso aparece como <b>a chegar</b>).</p></div>
   ${low.length ? `<div class="alerts mt"><div class="alert danger"><span class="alert-icon">📉</span><div class="alert-text"><b>Estoque baixo:</b> ${low.map((i) => `${esc(i.name)} (${qtyFmt(bal[i.id] || 0)} ${esc(i.measure)})`).join(', ')}</div></div></div>` : ''}
   ${!state.stockItems.length ? `<div class="card mt"><div class="empty"><p>Nenhum item ainda.</p><p class="muted">Comece pelo <b>📋 Levantamento</b>: escreva cada material e a quantidade contada (ex.: Cabo 2 mm — 1.000 m).</p></div></div>` : ''}
   ${Object.entries(byGrp).sort(([a], [b]) => a.localeCompare(b)).map(([g, list]) => `<div class="card mt"><h2>${esc(g)}</h2><ul class="tx-list">${list.map((i) => {
@@ -212,7 +213,7 @@ function openStockCount(extra = 3) {
 function billItemsField(items = []) {
   if (!stockOn()) return '';
   const rows = items.length ? items : [{}];
-  return `<div class="field full"><span>📦 Itens para o estoque <small class="muted">(opcional — entram no estoque quando a conta for paga)</small></span>
+  return `<div class="field full"><span>📦 Itens para o estoque <small class="muted">(opcional — no cartão entram na hora; nas outras formas, quando a conta for paga)</small></span>
     <div class="st-new" id="biRows">${rows.map((x, k) => biRow(x, k)).join('')}</div>
     <datalist id="stNames">${(state.stockItems || []).filter((i) => i.active).map((i) => `<option value="${esc(i.name)}">`).join('')}</datalist>
     <button type="button" class="btn small" id="biMore" style="justify-self:start">+ item</button></div>`;

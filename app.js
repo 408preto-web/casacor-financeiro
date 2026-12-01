@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 60; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 61; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -1247,7 +1247,7 @@ function openBill(id) {
     <div class="detail-head"><div><h2 style="margin:0">${esc(b.supplier)}</h2><div class="muted">${esc(b.description || '')}</div></div>
       <div class="detail-amount">${money(b.cents)} ${statusBadge(b)}</div></div>
     <dl class="detail">
-      ${billItemsText(b) ? `<dt>Itens</dt><dd>📦 ${esc(billItemsText(b))} ${b.status === 'paid' ? '<span class="badge paid">entrou no estoque</span>' : '<span class="muted small">(entram no estoque quando a conta for paga)</span>'}</dd>` : ''}
+      ${billItemsText(b) ? `<dt>Itens</dt><dd>📦 ${esc(billItemsText(b))} ${b.status === 'paid' || (b.method === 'cartao' && b.status === 'pending' && isApproved(b)) ? '<span class="badge paid">entrou no estoque</span>' : '<span class="muted small">(entram no estoque quando a conta for paga)</span>'}</dd>` : ''}
       ${b.approval === 'requested' && b.status === 'pending' ? `<dt>Aprovação</dt><dd><span class="badge open">⏳ aguardando aprovação</span></dd>` : ''}
       ${b.approval === 'rejected' ? `<dt>Aprovação</dt><dd><span class="badge late">❌ recusada</span>${b.approval_note ? ' — ' + esc(b.approval_note) : ''}${b.approval_by ? ` <span class="muted small">(${esc(memberName(b.approval_by))})</span>` : ''}</dd>` : ''}
       ${b.approval === 'approved' && b.approval_by && b.approval_by !== b.created_by ? `<dt>Aprovada por</dt><dd>${esc(memberName(b.approval_by))}${b.approval_at ? ' em ' + fmtDate(String(b.approval_at).slice(0, 10)) : ''}</dd>` : ''}
