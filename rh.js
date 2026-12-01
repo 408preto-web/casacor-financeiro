@@ -20,7 +20,7 @@ const HR_KINDS = {
 };
 const WEEKDAYS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
 const EXPERIENCE = [[90, '90 dias (45 + 45)'], [45, '45 dias'], [30, '30 dias'], [0, 'Sem experiência']];
-const rhui = { tab: 'func', showTerminated: false, evMonth: '', evEmp: '', pay: { type: 'M30', month: '', week: '' } };
+const rhui = { tab: 'func', showTerminated: false, evMonth: '', evEmp: '', pay: { type: 'M30', month: '', week: '' }, payDays: {} };
 
 const isHR = () => !!state.me && (state.me.role === 'admin' || (state.me.can_hr === true && ['member', 'payer'].includes(state.me.role)));
 const empById = (id) => state.employees?.find((e) => e.id === id);
@@ -196,11 +196,14 @@ function payrollRows(type, refDate) {
         .reduce((s, x) => s + overlapDays(x, bFrom, bTo), 0);
       const fullDays = isWeekly ? Number(e.work_days_week || 6) : 15;
       const days = Math.max(0, fullDays - absent);
-      const va = Math.round(toCents(e.va_daily || 0) * days), vt = Math.round(toCents(e.vt_daily || 0) * days);
       const ref = `${e.id}:${type}:${refDate}`;
+      // dias de VA (almoço) e VT (transporte) digitados na folha (ex.: 12, 13 ou 14 dias no evento)
+      const ov = rhui.payDays[ref] || {};
+      const vaDays = ov.va ?? days, vtDays = ov.vt ?? days;
+      const va = Math.round(toCents(e.va_daily || 0) * vaDays), vt = Math.round(toCents(e.vt_daily || 0) * vtDays);
       const bill = genBill(ref); const linked = bill ? genAll(ref) : [];
       const paidSum = linked.reduce((s, b) => s + (b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents), 0);
-      return { emp: e, base, events, adj, days, fullDays, absent, va, vt, total: Math.max(0, base + va + vt + adj), ref, bill, linked, paidSum, done: !!bill };
+      return { emp: e, base, events, adj, days, vaDays, vtDays, fullDays, absent, va, vt, total: Math.max(0, base + va + vt + adj), ref, bill, linked, paidSum, done: !!bill };
     });
 }
 
@@ -344,7 +347,11 @@ function rhFolha() {
         <td>${r.done ? '✅' : `<input type="checkbox" data-payrow="${r.emp.id}" ${r.total > 0 ? 'checked' : ''}>`}</td>
         <td><b>${esc(r.emp.name)}</b>${r.done ? '' : `<br><button type="button" class="link-btn small" data-paylink="${r.emp.id}">já paguei como conta comum</button>`}<div class="tx-meta">${esc(r.emp.job_title || '')}${r.emp.pix_key ? ' · Pix' : r.emp.bank_info ? ' · transferência' : ' · <span class="neg">sem Pix/conta</span>'}</div></td>
         <td>${money(r.base)}</td>
-        <td>${r.va + r.vt ? `${money(r.va + r.vt)}<div class="tx-meta">${r.days} dia(s)${r.absent ? ` (−${r.absent} falta/atestado)` : ''}${r.va ? ` · VA ${money(r.va)}` : ''}${r.vt ? ` · VT ${money(r.vt)}` : ''}</div>` : '—'}</td>
+        <td>${!r.done && (Number(r.emp.va_daily) || Number(r.emp.vt_daily)) ? `<b>${money(r.va + r.vt)}</b><div class="days-edit">
+            ${Number(r.emp.va_daily) ? `<label>VA <input type="number" class="days-in" min="0" max="31" inputmode="numeric" data-daysref="${r.ref}" data-dayskind="va" value="${r.vaDays}"> dias</label>` : ''}
+            ${Number(r.emp.vt_daily) ? `<label>VT <input type="number" class="days-in" min="0" max="31" inputmode="numeric" data-daysref="${r.ref}" data-dayskind="vt" value="${r.vtDays}"> dias</label>` : ''}</div>
+            <div class="tx-meta">${r.va ? `VA ${money(r.va)}` : ''}${r.va && r.vt ? ' · ' : ''}${r.vt ? `VT ${money(r.vt)}` : ''}${r.absent ? ` · −${r.absent} falta/atestado` : ''}</div>`
+          : r.va + r.vt ? `${money(r.va + r.vt)}<div class="tx-meta">${r.vaDays === r.vtDays ? `${r.vaDays} dia(s)` : `VA ${r.vaDays}d · VT ${r.vtDays}d`}${r.absent ? ` (−${r.absent} falta/atestado)` : ''}${r.va ? ` · VA ${money(r.va)}` : ''}${r.vt ? ` · VT ${money(r.vt)}` : ''}</div>` : '—'}</td>
         <td>${r.events.length ? `<span class="${r.adj >= 0 ? 'pos' : 'neg'}">${r.adj >= 0 ? '+' : '−'} ${money(Math.abs(r.adj))}</span><div class="tx-meta">${r.events.map((x) => `${HR_KINDS[x.kind].label}${Number(x.quantity) ? ` ${String(Number(x.quantity)).replace('.', ',')}${HR_KINDS[x.kind].unit === 'horas' ? 'h' : 'd'}` : ''}`).join(', ')}</div>` : '—'}</td>
         <td>${r.done ? `<button type="button" class="link-btn" data-openbill="${r.bill.id}">já gerado · ${r.bill.status === 'paid' ? `pago ${fmtDate(r.bill.paid_at)}` : r.bill.approval === 'requested' ? 'aguardando aprovação' : `a pagar ${fmtDate(r.bill.due_date)}`} · ${money(r.paidSum)}${r.linked.length > 1 ? ` (${r.linked.length} contas)` : ''}</button>${r.linked.some((b) => !isFolhaBill(b)) ? `<br><button type="button" class="link-btn small" data-payunlink="${r.emp.id}">desfazer (não foi esta conta)</button>` : ''}` : `<input class="pay-input" data-payval="${r.emp.id}" inputmode="decimal" value="${centsToInput(r.total)}">${r.total > 0 ? '' : `<div class="tx-meta neg">${zeroPayReason(r, p.type)}</div>`}`}</td>
       </tr>`).join('')}</tbody></table>
@@ -370,6 +377,11 @@ function bindRH(v) {
   $('#payMonth')?.addEventListener('change', (e) => { rhui.pay.month = e.target.value; render(); });
   $('#payWeek')?.addEventListener('change', (e) => { rhui.pay.week = e.target.value; render(); });
   $('#genPay')?.addEventListener('click', generatePayroll);
+  // dias de VA/VT digitados: recalcula a linha (e o total a pagar)
+  $$('[data-daysref]', v).forEach((inp) => inp.addEventListener('change', () => {
+    const n = Math.max(0, Math.min(31, Math.round(Number(inp.value) || 0)));
+    (rhui.payDays[inp.dataset.daysref] ||= {})[inp.dataset.dayskind] = n; render();
+  }));
   $$('[data-openbill]', v).forEach((b) => b.addEventListener('click', () => openBill(b.dataset.openbill)));
   $$('[data-paylink]', v).forEach((b) => b.addEventListener('click', () => openPayLink(b.dataset.paylink)));
   $$('[data-payunlink]', v).forEach((b) => b.addEventListener('click', () => unlinkPay(b.dataset.payunlink)));
@@ -518,8 +530,8 @@ async function generatePayroll() {
       id: uuid(), supplier: e.name, description: desc, area_id: area?.id || null, purchase_date: date, edition: state.settings.edition,
       amount: cents / 100, due_date: date, method: e.pix_key ? 'pix' : 'transferencia', pix_key: e.pix_key || '', bank_info: e.pix_key ? '' : e.bank_info || '',
       notes: [`Salário: ${money(r.base)}`,
-        r.va ? `Vale-alimentação: ${r.days} dia(s) = ${money(r.va)}` : '',
-        r.vt ? `Vale-transporte: ${r.days} dia(s) = ${money(r.vt)}` : '',
+        r.va ? `Vale-alimentação: ${r.vaDays} dia(s) = ${money(r.va)}` : '',
+        r.vt ? `Vale-transporte: ${r.vtDays} dia(s) = ${money(r.vt)}` : '',
         ...r.events.map((x) => `${HR_KINDS[x.kind].label} ${fmtDate(x.date)}: ${toCents(x.amount) >= 0 ? '+' : '−'}${money(Math.abs(toCents(x.amount)))}`),
         cents !== r.total ? `Valor ajustado na folha: ${money(cents)}` : ''].filter(Boolean).join(' · '),
       employee_id: e.id, payroll_ref: r.ref, attachments: [],
