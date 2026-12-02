@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 72; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 73; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -443,7 +443,9 @@ async function loadOtherUnitsDue() {
   const others = myUnits().map((u) => u.code).filter((c) => c !== state.unit);
   if (!isPayer() || !others.length) { state.otherDue = []; return; }
   try {
-    const rows = await api.select('bills', `select=id,unit,supplier,amount,due_date,method,card_id&status=eq.pending&due_date=lte.${addDaysISO(todayISO(), 1)}&unit=in.(${others.join(',')})&order=due_date`);
+    // inclui "approval": pedido de compra ainda não aprovado (ou recusado) não é conta a pagar
+    const cols = `id,unit,supplier,amount,due_date,method,card_id${state.approvalOn ? ',approval' : ''}`;
+    const rows = await api.select('bills', `select=${cols}&status=eq.pending&due_date=lte.${addDaysISO(todayISO(), 1)}&unit=in.(${others.join(',')})&order=due_date`);
     state.otherDue = rows.filter((b) => !b.approval || b.approval === 'approved').map((b) => ({ ...b, cents: toCents(b.amount) }));
   } catch { state.otherDue = state.otherDue || []; }
 }
