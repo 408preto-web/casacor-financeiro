@@ -50,6 +50,36 @@ function findBoletoInText(text) {
   return parsed.find((p) => p.ok) || parsed[0] || null;
 }
 
+/* Leitor de códigos (código de barras do boleto e QR Code) que funciona também no iPhone/iPad,
+   com a foto em qualquer posição (ZXing compilado para o navegador). */
+const ZXW_VER = '2.2.4';
+const ZXW = `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXW_VER}/dist/iife/reader/index.js`;
+async function zxw() {
+  await loadScriptOnce(ZXW);
+  if (!zxw.ready) {
+    ZXingWASM.prepareZXingModule({ overrides: { locateFile: (p, pre) => (p.endsWith('.wasm') ? `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXW_VER}/dist/reader/${p}` : pre + p) } });
+    zxw.ready = true;
+  }
+  return ZXingWASM;
+}
+/** Lê códigos da foto/PDF. formats: ['ITF'] (boleto) ou ['QRCode'] (Pix). Tenta a foto inteira e, se preciso, em tamanho maior. */
+async function readCodes(file, formats) {
+  const Z = await zxw(); const src = await fileToCanvas(file); const found = [];
+  for (const maxSide of [2400, 3600, 1400]) {
+    const k = Math.min(1, maxSide / Math.max(src.width, src.height));
+    const cv = document.createElement('canvas'); cv.width = Math.round(src.width * k); cv.height = Math.round(src.height * k);
+    const ctx = cv.getContext('2d', { willReadFrequently: true }); ctx.drawImage(src, 0, 0, cv.width, cv.height);
+    const res = await Z.readBarcodes(ctx.getImageData(0, 0, cv.width, cv.height), { formats, tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, maxNumberOfSymbols: 8 });
+    for (const r of res) if (r.isValid && r.text && !found.includes(r.text)) found.push(r.text);
+    if (found.length || k === 1) break;
+  }
+  return found;
+}
+async function readBarcodeZX(file) {
+  const codes = await readCodes(file, ['ITF']);
+  return codes.map(parseBoleto).find(Boolean) || null;
+}
+
 async function readBoletoFile(file) {
   // Android: leitor de código de barras do próprio aparelho, se existir
   if (/^image\//.test(file.type) && 'BarcodeDetector' in window) {
@@ -57,6 +87,11 @@ async function readBoletoFile(file) {
       const det = new BarcodeDetector({ formats: ['itf'] }); const codes = await det.detect(await createImageBitmap(file));
       const hit = codes.map((c) => parseBoleto(c.rawValue)).find(Boolean); if (hit) return { info: hit, text: '' };
     } catch { /* segue com a leitura do texto */ }
+  }
+  // iPhone/iPad e foto deitada: lê o código de barras (mais certo que ler os números pela foto)
+  if (/^image\//.test(file.type) || /pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
+    const hit = await readBarcodeZX(file).catch(() => null);
+    if (hit) { const text = await readReceipt(file).catch(() => ''); return { info: hit, text }; }
   }
   const text = await readReceipt(file);
   return { info: findBoletoInText(text), text };
@@ -118,6 +153,7 @@ function qrCodesIn(cv, sx, sy, sw, sh, k) {
 }
 
 async function readQrPix(file) {
+  try { const hit = (await readCodes(file, ['QRCode'])).map(parsePixPayload).find(Boolean); if (hit) return hit; } catch { /* usa os leitores abaixo */ }
   const cv = await fileToCanvas(file);
   if ('BarcodeDetector' in window) {
     try { const codes = await new BarcodeDetector({ formats: ['qr_code'] }).detect(cv); const hit = codes.map((c) => parsePixPayload(c.rawValue)).find(Boolean); if (hit) return hit; } catch { /* usa o leitor abaixo */ }
