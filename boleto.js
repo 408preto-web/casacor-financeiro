@@ -97,9 +97,24 @@ async function fileToCanvas(file) {
     const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
     await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise; return cv;
   }
-  const bmp = await createImageBitmap(file); const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file));
+  const k = Math.min(1, 3600 / Math.max(bmp.width, bmp.height));
   const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
   cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height); return cv;
+}
+
+/** Todos os QR Codes de um pedaço do canvas: lê um, apaga, lê o próximo (nota fiscal + Pix na mesma foto). */
+function qrCodesIn(cv, sx, sy, sw, sh, k) {
+  const c2 = document.createElement('canvas'); c2.width = Math.max(1, Math.round(sw * k)); c2.height = Math.max(1, Math.round(sh * k));
+  const ctx = c2.getContext('2d', { willReadFrequently: true }); ctx.drawImage(cv, sx, sy, sw, sh, 0, 0, c2.width, c2.height);
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const r = jsQR(ctx.getImageData(0, 0, c2.width, c2.height).data, c2.width, c2.height, { inversionAttempts: 'attemptBoth' });
+    if (!r) break; out.push(r.data);
+    const l = r.location; const xs = [l.topLeftCorner.x, l.topRightCorner.x, l.bottomLeftCorner.x, l.bottomRightCorner.x], ys = [l.topLeftCorner.y, l.topRightCorner.y, l.bottomLeftCorner.y, l.bottomRightCorner.y];
+    const pad = 12; ctx.fillStyle = '#fff'; ctx.fillRect(Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) - Math.min(...xs) + 2 * pad, Math.max(...ys) - Math.min(...ys) + 2 * pad);
+  }
+  return out;
 }
 
 async function readQrPix(file) {
@@ -108,11 +123,16 @@ async function readQrPix(file) {
     try { const codes = await new BarcodeDetector({ formats: ['qr_code'] }).detect(cv); const hit = codes.map((c) => parsePixPayload(c.rawValue)).find(Boolean); if (hit) return hit; } catch { /* usa o leitor abaixo */ }
   }
   await loadScriptOnce(JSQR);
-  for (const k of [1, 0.6, 0.35]) { // tenta em tamanhos diferentes (foto grande / QR pequeno)
-    const c2 = document.createElement('canvas'); c2.width = Math.round(cv.width * k); c2.height = Math.round(cv.height * k);
-    const ctx = c2.getContext('2d'); ctx.drawImage(cv, 0, 0, c2.width, c2.height);
-    const r = jsQR(ctx.getImageData(0, 0, c2.width, c2.height).data, c2.width, c2.height);
-    const hit = r && parsePixPayload(r.data); if (hit) return hit;
+  const W = cv.width, H = cv.height; const pix = (list) => list.map(parsePixPayload).find(Boolean);
+  // 1º a foto inteira em alguns tamanhos; depois pedaços (QR pequeno num canto da folha) em tamanho maior
+  const fit = (n) => Math.min(1, n / Math.max(W, H));
+  for (const k of [fit(1600), fit(2400), fit(900)]) { const hit = pix(qrCodesIn(cv, 0, 0, W, H, k)); if (hit) return hit; }
+  for (const n of [2, 3]) {
+    const tw = Math.ceil(W / n), th = Math.ceil(H / n), ox = Math.round(tw * 0.25), oy = Math.round(th * 0.25);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      const sx = Math.max(0, x * tw - ox), sy = Math.max(0, y * th - oy), sw = Math.min(W - sx, tw + 2 * ox), sh = Math.min(H - sy, th + 2 * oy);
+      for (const k of [Math.min(2, 1400 / Math.max(sw, sh)), Math.min(1, 900 / Math.max(sw, sh))]) { const hit = pix(qrCodesIn(cv, sx, sy, sw, sh, k)); if (hit) return hit; }
+    }
   }
   return null;
 }
@@ -158,14 +178,15 @@ function parsePixGuide(text) {
   return { cents, due, dueLabeled, payee, copia: cc ? cc[0] : '' };
 }
 
-/** Lê a foto girada 90° para um lado e para o outro; fica com a leitura que tem mais palavras da guia. */
+/** Lê a foto girada (90° para um lado, para o outro e de cabeça para baixo); fica com a leitura que tem mais palavras da guia. */
 async function readRotated(file, firstText, good) {
   file._rotTried = true;
   const score = (t) => { const n = normR(t); const g = parsePixGuide(t); return ['pagar', 'valor', 'total', 'vencimento', 'fgts', 'guia', 'recolher', 'pix', 'empregador', 'pagamento', 'comprovante', 'transferencia', 'beneficiario'].filter((w) => n.includes(w)).length + (g.cents ? 2 : 0) + (g.dueLabeled ? 3 : g.due ? 1 : 0) + (good && good(t) ? 10 : 0); };
   let best = firstText, bestScore = score(firstText);
-  const bmp = await createImageBitmap(file); const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
-  for (const ang of [90, -90]) {
-    const cv = document.createElement('canvas'); cv.width = Math.round(bmp.height * k); cv.height = Math.round(bmp.width * k);
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file)); const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  for (const ang of [90, -90, 180]) {
+    const side = ang !== 180;
+    const cv = document.createElement('canvas'); cv.width = Math.round((side ? bmp.height : bmp.width) * k); cv.height = Math.round((side ? bmp.width : bmp.height) * k);
     const ctx = cv.getContext('2d'); ctx.translate(cv.width / 2, cv.height / 2); ctx.rotate((ang * Math.PI) / 180);
     ctx.drawImage(bmp, (-bmp.width * k) / 2, (-bmp.height * k) / 2, bmp.width * k, bmp.height * k);
     const t = await ocrImage(cv).catch(() => ''); const s = score(t);
