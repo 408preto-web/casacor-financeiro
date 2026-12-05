@@ -90,7 +90,7 @@ async function readBoletoFile(file) {
   }
   // iPhone/iPad e foto deitada: lê o código de barras (mais certo que ler os números pela foto)
   if (/^image\//.test(file.type) || /pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
-    const hit = await readBarcodeZX(file).catch(() => null);
+    const hit = await readBarcodeZX(file).catch((e) => { window.__scanErr = 'leitor de código: ' + (e?.message || e); return null; });
     if (hit) { const text = await readReceipt(file).catch(() => ''); return { info: hit, text }; }
   }
   const text = await readReceipt(file);
@@ -153,7 +153,7 @@ function qrCodesIn(cv, sx, sy, sw, sh, k) {
 }
 
 async function readQrPix(file) {
-  try { const hit = (await readCodes(file, ['QRCode'])).map(parsePixPayload).find(Boolean); if (hit) return hit; } catch { /* usa os leitores abaixo */ }
+  try { const hit = (await readCodes(file, ['QRCode'])).map(parsePixPayload).find(Boolean); if (hit) return hit; } catch (e) { window.__scanErr = 'leitor de QR: ' + (e?.message || e); }
   const cv = await fileToCanvas(file);
   if ('BarcodeDetector' in window) {
     try { const codes = await new BarcodeDetector({ formats: ['qr_code'] }).detect(cv); const hit = codes.map((c) => parsePixPayload(c.rawValue)).find(Boolean); if (hit) return hit; } catch { /* usa o leitor abaixo */ }
@@ -261,7 +261,7 @@ function bindBoletoScan() {
   btn.addEventListener('click', () => $('#bolFile', modalForm).click());
   $('#bolFile', modalForm).addEventListener('change', async (e) => {
     const file = e.target.files[0]; if (!file) return;
-    btn.disabled = true; btn.textContent = '⏳ Lendo…';
+    btn.disabled = true; btn.textContent = '⏳ Lendo…'; window.__scanErr = '';
     let kind = 'boleto';
     try {
       const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
@@ -288,7 +288,7 @@ function bindBoletoScan() {
         hint.innerHTML = `✅ Guia Pix lida: ${filled.map(esc).join(' · ')}. <b>Confira</b> antes de salvar.${q ? '' : ' (não consegui ler o QR Code — o Pix fica na foto anexada)'}`;
         return;
       }
-      hint.innerHTML = '⚠️ Não achei código de boleto nem QR Code Pix. Tente uma foto mais nítida, o PDF, ou cole o código.';
+      hint.innerHTML = '⚠️ Não achei código de boleto nem QR Code Pix. Tente uma foto mais nítida, o PDF, ou cole o código.' + (window.__scanErr ? `<br><small class="muted">Detalhe técnico (me mande um print): ${esc(window.__scanErr)} · versão ${APP_VERSION}</small>` : `<br><small class="muted">versão ${APP_VERSION}</small>`);
     } catch (err) { hint.textContent = '⚠️ ' + err.message; }
     finally { modalForm._addPending?.(file, kind); btn.disabled = false; btn.textContent = '📷 Ler boleto ou Pix (foto ou PDF)'; e.target.value = ''; }
   });
