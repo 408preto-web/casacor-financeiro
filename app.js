@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 73; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 74; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -668,6 +668,13 @@ function filteredBills() {
     (!q || `${b.supplier} ${b.description} ${b.notes} ${b.pix_key}`.toLowerCase().includes(q)));
 }
 const editions = () => [...new Set(state.bills.map((b) => b.edition).concat(state.settings.edition).filter(Boolean))].sort().reverse();
+/** Opções de edição no lançamento: a atual, a próxima (ex.: 2026 e 2027) e a da conta, se for outra. */
+function editionChoices(cur) {
+  const now = String(state.settings.edition || new Date().getFullYear());
+  const list = [now]; if (/^\d{4}$/.test(now)) list.push(String(Number(now) + 1));
+  if (cur && !list.includes(String(cur))) list.push(String(cur));
+  return list.sort();
+}
 
 function renderContas() {
   const f = ui.filter;
@@ -865,7 +872,7 @@ function renderAjustes() {
         <div class="row-actions"><button class="btn" id="editMe">Alterar meu nome</button><button class="btn danger" id="logout">Sair</button></div>
       </div>
       <div class="card mt"><h2>Edição do evento</h2>
-        <p class="muted">As contas novas são marcadas com a edição atual, para separar os gastos de cada ano nos relatórios.</p>
+        <p class="muted">As contas novas vêm marcadas com a edição atual. Despesa já do próximo evento? Na hora de lançar, toque no ano seguinte (ex.: <b>${/^\d{4}$/.test(String(state.settings.edition)) ? Number(state.settings.edition) + 1 : '2027'}</b>). Os relatórios separam por edição.</p>
         <p>Edição atual: <b>${esc(state.settings.edition || '—')}</b></p>
         ${isAdmin() ? '<button class="btn" id="editEdition">Alterar edição atual</button>' : ''}
       </div>
@@ -1080,7 +1087,9 @@ function openBillForm(bill, defaults = {}) {
       <label class="field"><span>Valor (R$) *</span><input class="amount-input" name="amount" inputmode="decimal" placeholder="0,00" value="${b.cents ? centsToInput(b.cents) : ''}" required autocomplete="off"></label>
       ${isEdit && bill.status === 'paid' && isPayer() ? `<label class="field"><span>Valor pago (R$) <small class="muted">— o que aparece nas listas e relatórios</small></span><input class="amount-input" name="paid_amount" inputmode="decimal" value="${centsToInput(bill.paidCents ?? bill.cents)}" autocomplete="off"></label>` : ''}
       <label class="field"><span>Data da compra</span><input type="date" name="purchase_date" value="${b.purchase_date}" required></label>
-      <label class="field"><span>Edição</span><input name="edition" value="${esc(b.edition)}" inputmode="numeric" placeholder="Ex.: 2027"></label>
+      <div class="field"><span>Edição (de qual evento é a despesa)</span>
+        <div class="chips-select ed-pick">${editionChoices(b.edition).map((e) => `<label class="chip-opt"><input type="radio" name="edition_pick" value="${esc(e)}" ${String(b.edition) === e ? 'checked' : ''}><span>${esc(e)}${e === String(state.settings.edition) ? ' <small>(atual)</small>' : ''}</span></label>`).join('')}</div>
+        <input name="edition" value="${esc(b.edition)}" inputmode="numeric" placeholder="Outra edição (ex.: 2028)" class="ed-other"></div>
       <div class="field full"><span>Forma de pagamento *</span>
         <div class="chips-select">${Object.entries(METHODS).map(([k, m]) => `<label class="chip-opt"><input type="radio" name="method" value="${k}" ${b.method === k ? 'checked' : ''}><span>${m.icon} ${m.label}</span></label>`).join('')}</div></div>
       <label class="field full" data-for="pix"><span>Chave Pix</span><input name="pix_key" value="${esc(b.pix_key)}" placeholder="CPF/CNPJ, e-mail, telefone ou chave aleatória" autocomplete="off"></label>
@@ -1240,6 +1249,10 @@ function openBillForm(bill, defaults = {}) {
     $('[name="amount"]', modalForm).addEventListener('input', sync);
     bindSupplierAutofill(isEdit); // fornecedor conhecido → Pix, dados, área (fornecedores.js)
     bindBoletoScan(); // ler boleto por foto/PDF/código (boleto.js)
+    // edição: tocar no ano preenche o campo; digitar outro ano desmarca os botões
+    const edIn = $('[name="edition"]', modalForm);
+    $$('[name="edition_pick"]', modalForm).forEach((r) => r.addEventListener('change', () => { edIn.value = r.value; }));
+    edIn?.addEventListener('input', () => $$('[name="edition_pick"]', modalForm).forEach((r) => { r.checked = r.value === edIn.value.trim(); }));
     // Data digitada à mão → prazo "Outra data"
     $('[name="due_date"]', modalForm).addEventListener('change', () => { const c = $('[name="term"][value="custom"]', modalForm); if (c) c.checked = true; sync(); });
     // anexos novos vão se juntando (cada toque no botão acrescenta; a foto lida do boleto entra junto)
