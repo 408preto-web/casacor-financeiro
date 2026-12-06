@@ -425,7 +425,7 @@ function normContract(j) {
   };
 }
 /** Cadastra o contrato lido (texto colado ou leitura automática), com parcelas, entregas e as páginas anexadas. */
-async function saveReadContract(x, pageFiles = []) {
+async function saveReadContract(x, pageFiles = [], owner = '') {
   if (!x.client || !x.total) throw new Error('Faltam o cliente ou o valor do contrato.');
   if (unitsOn() && x.unit !== state.unit && !myUnits().some((u) => u.code === x.unit)) throw new Error(`Você não tem acesso à franquia ${unitName(x.unit)}.`);
   const id = uuid(); const unit = unitsOn() ? x.unit : undefined; const U = unit ? { unit } : {};
@@ -434,11 +434,20 @@ async function saveReadContract(x, pageFiles = []) {
     total: x.total / 100, pay_info: x.pay_info, signed_date: x.signed_date, signed_both: x.signed_both, notes: x.notes, attachments });
   if (x.parcelas.length) await api.insert('receivables', x.parcelas.map((p, i) => ({ ...U, contract_id: id, n: i + 1, amount: p.cents / 100, due_date: p.due })));
   const dl = [...x.casacor.map((d) => ({ party: 'casacor', ...d })), ...x.cliente.map((d) => ({ party: 'cliente', ...d }))]
-    .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null }));
+    .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null, owner_id: d.party === 'casacor' && owner ? owner : null }));
   if (dl.length) await api.insert('deliverables', dl);
   if (unit && unit !== state.unit) { state.unit = unit; applyUnit(); }
   toast('📄 Contrato cadastrado ✅ — confira a Conferência'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(id), 0);
 }
+const CT_OWNER_KEY = 'ct_entregas_resp';
+function ownerPick() {
+  let last = ''; try { last = localStorage.getItem(CT_OWNER_KEY) || ''; } catch {}
+  const team = state.members.filter((m) => !['pending', 'blocked', 'gate'].includes(m.role));
+  if (!team.some((m) => m.user_id === last)) last = '';
+  return `<label class="field full"><span>🎁 Responsável pelas entregas da CASACOR</span><select name="ct_owner"><option value="">— escolher depois —</option>${team.map((m) => `<option value="${m.user_id}" ${m.user_id === last ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+    <small class="muted">Todas as entregas (benefícios do cliente) já vão para essa pessoa. Depois dá para trocar item por item em Editar.</small></label>`;
+}
+function ownerSaved(v) { try { localStorage.setItem(CT_OWNER_KEY, v || ''); } catch {} return v || ''; }
 /** Resumo detalhado do contrato lido, para conferir antes de cadastrar. */
 function readPreview(x) {
   const li = (l, f) => (l.length ? `<ul style="margin:4px 0 8px;padding-left:18px">${l.map(f).join('')}</ul>` : '<p class="muted small">— nada no contrato —</p>');
@@ -457,10 +466,11 @@ function openPasteContract() {
     <p class="muted" style="margin-top:-6px">Cole aqui o texto do contrato lido — o bloco que começa com <b>CASACOR-CONTRATO</b>, inteiro. O app mostra um resumo para conferir antes de cadastrar.</p>
     <label class="field full"><textarea name="txt" rows="8" placeholder="CASACOR-CONTRATO { ... }"></textarea></label>
     <div id="ctPrev"></div>
+    ${ownerPick()}
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Cadastrar contrato</button></div>`,
   async (action, fd) => {
     let x; try { x = parseClaudeContract(fd.get('txt')); } catch (e) { toast(e.message); return false; }
-    try { await saveReadContract(x); } catch (e) { toast(e.message); return false; }
+    try { await saveReadContract(x, [], ownerSaved(fd.get('ct_owner'))); } catch (e) { toast(e.message); return false; }
   }, () => {
     const ta = $('[name="txt"]', modalForm);
     ta.addEventListener('input', () => {
@@ -568,10 +578,11 @@ function openReadContract(pages = []) {
     <div class="row-actions"><label class="btn file-btn">📷 + Página (foto ou PDF)<input type="file" id="rdIn" accept="image/*,application/pdf" multiple hidden></label>
       <button type="button" class="btn primary" id="rdGo">🔎 Ler</button></div>
     <div id="rdOut"></div>
+    <div id="rdOwner" hidden>${ownerPick()}</div>
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Fechar</button><button class="btn primary" value="save" id="rdSave" hidden>Cadastrar contrato</button></div>`,
-  async () => {
+  async (action, fd) => {
     if (!result) { toast('Toque em 🔎 Ler primeiro'); return false; }
-    try { await saveReadContract(result, pages); } catch (e) { toast(e.message); return false; }
+    try { await saveReadContract(result, pages, ownerSaved(fd.get('ct_owner'))); } catch (e) { toast(e.message); return false; }
   }, () => {
     const list = $('#rdPages', modalForm), out = $('#rdOut', modalForm), go = $('#rdGo', modalForm), save = $('#rdSave', modalForm);
     const draw = () => {
@@ -597,7 +608,7 @@ function openReadContract(pages = []) {
         if (!r.ok || !j.ok) throw new Error(j.error || 'Não consegui ler o contrato.');
         result = normContract(j.contrato);
         out.innerHTML = readPreview(result) + '<p class="muted small">Confira. Depois de cadastrar, dá para corrigir qualquer coisa no contrato (Editar). As fotos ficam anexadas.</p>';
-        save.hidden = false;
+        save.hidden = false; $('#rdOwner', modalForm).hidden = false;
       } catch (e) { out.innerHTML = `<p class="neg">⚠️ ${esc(e.message)}</p>`; }
       finally { go.disabled = !pages.length; }
     });
