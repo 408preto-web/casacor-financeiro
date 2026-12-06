@@ -160,8 +160,22 @@ function qrCodesIn(cv, sx, sy, sw, sh, k) {
   return out;
 }
 
+/** QR Code de nota fiscal (NFC-e / cupom): não é de pagamento. Tira a chave, o CNPJ de quem vendeu e, se tiver, o valor. */
+function parseNfQr(t) {
+  const s = String(t || '').trim(); if (/^000201/.test(s)) return null; // isso é Pix
+  const q = s.match(/[?&]p=([^&\s]+)/i); const ch = s.match(/(?:chNFe=|[?&]p=)(\d{44})/i) || s.match(/(?<!\d)(\d{44})(?!\d)/);
+  if (!ch && !/nfc-?e|sefaz|fazenda|nfe\./i.test(s)) return null;
+  const chave = ch ? ch[1] : ''; let cents = 0;
+  const v1 = s.match(/[?&]vNF=([\d.]+)/i); if (v1) cents = Math.round(Number(v1[1]) * 100);
+  if (!cents && q) { const parts = decodeURIComponent(q[1]).split('|'); if (parts.length >= 8 && /^\d+(\.\d+)?$/.test(parts[4])) cents = Math.round(Number(parts[4]) * 100); } // QR "offline" traz o valor
+  const cnpj = chave ? chave.slice(6, 20) : '';
+  return { chave, cnpj, cents, url: s.slice(0, 300) };
+}
+const fmtCnpj = (c) => (c && c.length === 14 ? `${c.slice(0, 2)}.${c.slice(2, 5)}.${c.slice(5, 8)}/${c.slice(8, 12)}-${c.slice(12)}` : c);
+
 async function readQrPix(file) {
-  try { const hit = (await readCodes(file, ['QRCode'])).map(parsePixPayload).find(Boolean); if (hit) return hit; } catch (e) { window.__scanErr = 'leitor de QR: ' + (e?.message || e); }
+  window.__qrTexts = [];
+  try { const all = await readCodes(file, ['QRCode']); window.__qrTexts = all; const hit = all.map(parsePixPayload).find(Boolean); if (hit) return hit; } catch (e) { window.__scanErr = 'leitor de QR: ' + (e?.message || e); }
   const cv = await fileToCanvas(file);
   if ('BarcodeDetector' in window) {
     try { const codes = await new BarcodeDetector({ formats: ['qr_code'] }).detect(cv); const hit = codes.map((c) => parsePixPayload(c.rawValue)).find(Boolean); if (hit) return hit; } catch { /* usa o leitor abaixo */ }
@@ -274,6 +288,11 @@ function bindBoletoScan() {
     let kind = 'boleto';
     try {
       const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
+      // QR Code da nota fiscal (se houver): não é de pagamento; a chave vai para as observações
+      const nfInfo = async () => { await qrP; const nf = (window.__qrTexts || []).map(parseNfQr).find(Boolean);
+        if (nf?.chave) { const n = $('[name="notes"]', modalForm); if (n && !n.value.includes(nf.chave)) n.value = (n.value ? n.value + '\n' : '') + `Nota fiscal (chave): ${nf.chave}`; }
+        return nf; };
+      const nfTxt = (nf) => (nf ? ` · 🧾 também achei o <b>QR Code da nota fiscal</b> (não é de pagamento${nf.cnpj ? ` — CNPJ ${fmtCnpj(nf.cnpj)}` : ''})` : '');
       let { info, text } = await readBoletoFile(file);
       if (!info && /^image\//.test(file.type) && !parsePixGuide(text).dueLabeled && !findBoletoInText(text)) {
         // iPad/celular de lado: gira a foto e lê de novo (boleto ou guia)
@@ -286,8 +305,10 @@ function bindBoletoScan() {
         // quem recebe: se não saiu no texto, usa o nome do QR Code Pix impresso no boleto (boleto híbrido)
         const sup = $('[name="supplier"]', modalForm);
         if (sup && !sup.value) { const q = await qrP; if (q?.name) { sup.value = q.name; sup.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`beneficiário ${q.name}`); } }
-        hint.innerHTML = info.partial ? `✅ Boleto lido: ${filled.map(esc).join(' · ')}. <b>Confira.</b> O código completo não saiu nítido na foto — a foto fica anexada (se for pagar pelo código, cole ou digite).`
-          : `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
+        const q2 = await qrP; const nf = await nfInfo();
+        const qrTxt = (q2 ? ' · 🔳 o QR Code do boleto é de <b>Pix</b>' : '') + nfTxt(nf);
+        hint.innerHTML = info.partial ? `✅ Boleto lido: ${filled.map(esc).join(' · ')}. <b>Confira.</b> O código completo não saiu nítido na foto — a foto fica anexada (se for pagar pelo código, cole ou digite).${qrTxt}`
+          : `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.${qrTxt}`;
         return;
       }
       const q = await qrP; let g = parsePixGuide(text);
@@ -298,7 +319,16 @@ function bindBoletoScan() {
       if (q || g.copia || (g.cents && (/\bpix\b/.test(normR(text)) || g.payee))) {
         kind = 'pix';
         const filled = applyPixGuide(q, g, text);
-        hint.innerHTML = `✅ Guia Pix lida: ${filled.map(esc).join(' · ')}. <b>Confira</b> antes de salvar.${q ? '' : ' (não consegui ler o QR Code — o Pix fica na foto anexada)'}`;
+        const nf = await nfInfo();
+        hint.innerHTML = `✅ ${q ? '🔳 QR Code de <b>Pix</b> lido' : 'Guia Pix lida'}: ${filled.map(esc).join(' · ')}. <b>Confira</b> antes de salvar.${q ? '' : ' (não consegui ler o QR Code — o Pix fica na foto anexada)'}${nfTxt(nf)}`;
+        return;
+      }
+      // só o QR Code da nota fiscal: não serve para pagar, mas guarda a nota e o valor
+      const nf = await nfInfo();
+      if (nf) {
+        kind = 'nf';
+        const a = $('[name="amount"]', modalForm); if (nf.cents && a && !parseMoney(a.value)) { a.value = centsToInput(nf.cents); a.dispatchEvent(new Event('input', { bubbles: true })); }
+        hint.innerHTML = `🧾 Esse QR Code é da <b>nota fiscal</b> — não é de pagamento (não é Pix nem boleto).${nf.cents ? ` Valor da nota: <b>${money(nf.cents)}</b>.` : ''}${nf.cnpj ? ` CNPJ de quem vendeu: ${fmtCnpj(nf.cnpj)}.` : ''} A foto fica anexada como <b>Nota fiscal</b>. Para pagar, leia o boleto ou o QR Code do Pix.`;
         return;
       }
       hint.innerHTML = '⚠️ Não achei código de boleto nem QR Code Pix. Tente uma foto mais nítida, o PDF, ou cole o código.' + (window.__scanErr ? `<br><small class="muted">Detalhe técnico (me mande um print): ${esc(window.__scanErr)} · versão ${APP_VERSION}</small>` : `<br><small class="muted">versão ${APP_VERSION}</small>`);
