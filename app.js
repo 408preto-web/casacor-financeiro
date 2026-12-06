@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 79; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 80; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -188,6 +188,7 @@ async function loadAll({ quiet = false } = {}) {
     await loadGate(); // portaria da obra (portaria.js)
     await loadObra(); // cronograma da obra (obra.js)
     await loadStock(); // estoque (estoque.js)
+    await loadContracts(); // contratos e recebíveis (contratos.js)
     state.budgets = isPayer() ? await api.select('area_budgets', 'select=*').catch(() => null) : null; // orçamento por área
     state.invites = me?.role === 'admin' ? await api.select('invites', 'select=*&used_at=is.null&order=created_at.desc').catch(() => null) : null;
     await loadOtherUnitsDue();
@@ -396,7 +397,7 @@ async function boot() {
 }
 
 /* ---------- Navegação ---------- */
-const TITLES = { painel: 'Painel', contas: 'Contas', cartoes: 'Cartões da empresa', relatorios: 'Relatórios', rh: 'RH — Pessoal', portaria: 'Portaria da obra', obra: 'Obra — cronograma', estoque: 'Estoque', equipe: 'Equipe', ajustes: 'Ajustes' };
+const TITLES = { contratos: 'Contratos e recebíveis', painel: 'Painel', contas: 'Contas', cartoes: 'Cartões da empresa', relatorios: 'Relatórios', rh: 'RH — Pessoal', portaria: 'Portaria da obra', obra: 'Obra — cronograma', estoque: 'Estoque', equipe: 'Equipe', ajustes: 'Ajustes' };
 function setView(v) {
   ui.view = v;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
@@ -420,10 +421,13 @@ function render() {
   $('.nav-item[data-view="obra"]').hidden = !canObra();
   $('.nav-item[data-view="portaria"]').hidden = !canGate();
   $('.nav-item[data-view="estoque"]').hidden = !canStock();
+  const ctNav = contractsOn() && (canContracts() || myDeliverables().length > 0);
+  $('.nav-item[data-view="contratos"]').hidden = !ctNav;
+  if (ui.view === 'contratos' && !ctNav) ui.view = 'painel';
   if (ui.view === 'estoque' && !canStock()) ui.view = 'painel';
   if (ui.view === 'portaria' && !canGate()) ui.view = 'painel';
   if (ui.view === 'obra' && !canObra()) ui.view = 'painel';
-  const views = { painel: renderPainel, contas: renderContas, cartoes: renderCartoes, relatorios: renderRelatorios, rh: renderRH, portaria: renderPortaria, obra: renderObra, estoque: renderEstoque, equipe: renderEquipe, ajustes: renderAjustes };
+  const views = { contratos: renderContratos, painel: renderPainel, contas: renderContas, cartoes: renderCartoes, relatorios: renderRelatorios, rh: renderRH, portaria: renderPortaria, obra: renderObra, estoque: renderEstoque, equipe: renderEquipe, ajustes: renderAjustes };
   $('#view').innerHTML = views[ui.view]();
   bindView();
   updateBadges(); updatePill();
@@ -483,6 +487,7 @@ function updateBadges() {
   const ob = $('.nav-item[data-view="obra"] .nav-badge'); if (ob) { ob.textContent = no; ob.hidden = !no; }
   const np = isAdmin() ? state.members.filter((m) => m.role === 'pending').length : 0;
   const eb = $('.nav-item[data-view="equipe"] .nav-badge'); if (eb) { eb.textContent = np; eb.hidden = !np; }
+  const nc = contractsBadge(); const cb = $('.nav-item[data-view="contratos"] .nav-badge'); if (cb) { cb.textContent = nc; cb.hidden = !nc; }
   const nh = isHR() ? rhAlerts().filter((a) => a.level !== 'info').length + payrollReminders().filter((r) => r.n <= 1).length : 0;
   const hb = $('.nav-item[data-view="rh"] .nav-badge'); if (hb) { hb.textContent = nh; hb.hidden = !nh; }
   try { n + np ? navigator.setAppBadge?.(n + np) : navigator.clearAppBadge?.(); } catch { /* sem suporte */ }
@@ -626,6 +631,7 @@ function renderPainel() {
   ${alert}
   ${tomorrowAlert}
   ${isPayer() ? otherUnitsAlert() : ''}
+  ${contractsPainelAlert()}
   ${isPayer() ? budgetAlerts() : ''}
   ${isPayer() && requestBills().length ? `<div class="alerts"><div class="alert info"><span class="alert-icon">📝</span><div class="alert-text"><b>${requestBills().length} solicitação(ões) de compra aguardando aprovação</b> (${money(sumCents(requestBills()))}) <span class="muted">${[...new Set(requestBills().map((b) => firstName(b.created_by)))].map(esc).join(', ')}</span></div><button class="btn small primary" data-reqs="1">Ver e aprovar</button></div></div>` : ''}
   ${isHR() ? payrollBanner() : ''}
@@ -827,9 +833,9 @@ function renderEquipe() {
   const row = (m) => `<li class="member-row">
       <div class="avatar">${esc((m.name || '?').charAt(0).toUpperCase())}</div>
       <div class="tx-main"><div class="tx-title">${esc(m.name)}${m.user_id === state.me.user_id ? ' <span class="muted">(você)</span>' : ''}</div>
-        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
+        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
         ${isAdmin() && unitsOn() && myUnits().length > 1 && m.user_id !== state.me.user_id && (state.unitStrict || m.role !== 'admin') ? `<div class="unit-checks small">${myUnits().map((u) => `<label class="check"><input type="checkbox" data-munit="${m.user_id}" value="${u.code}" ${(m.units || []).includes(u.code) ? 'checked' : ''} ${canManage(m) ? '' : 'disabled'}><span>${esc(u.name)}</span></label>`).join('')}</div>` : ''}</div>
-      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
+      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'can_contracts' in m ? `<label class="check hr-toggle"><input type="checkbox" data-ctacc="${m.user_id}" ${m.can_contracts ? 'checked' : ''}><span>Acesso a Contratos</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
     </li>`;
   return `
   ${isAdmin() && pending.length ? `<div class="card attention"><h2>⏳ Aguardando sua aprovação</h2><ul class="tx-list">${pending.map((m) => `<li class="member-row">
@@ -937,10 +943,18 @@ function bindView() {
   if (ui.view === 'portaria') bindPortaria(v);
   if (ui.view === 'obra') bindObra(v);
   if (ui.view === 'estoque') bindEstoque(v);
+  if (ui.view === 'contratos') bindContratos(v);
+  $$('[data-goview]', v).forEach((b) => b.addEventListener('click', () => { if (b.dataset.gotab) cui.tab = b.dataset.gotab; setView(b.dataset.goview); }));
   if (ui.view === 'rh') bindRH(v);
   else $$('[data-emp]', v).forEach((el) => el.addEventListener('click', () => openEmployee(el.dataset.emp)));
   $$('[data-genfolha]', v).forEach((b) => b.addEventListener('click', () => { const [t, d] = b.dataset.genfolha.split('|'); goToPayroll(t, d); }));
   if (ui.view === 'equipe') {
+    $$('[data-ctacc]', v).forEach((c) => c.addEventListener('change', async () => {
+      try {
+        await api.update('members', `user_id=eq.${c.dataset.ctacc}`, { can_contracts: c.checked });
+        toast(c.checked ? '💼 Acesso a Contratos liberado' : 'Acesso a Contratos retirado'); await loadAll({ quiet: true }); render();
+      } catch (e) { toast(e.message); render(); }
+    }));
     $$('[data-seeall]', v).forEach((c) => c.addEventListener('change', async () => {
       try {
         await api.update('members', `user_id=eq.${c.dataset.seeall}`, { see_all: c.checked });
@@ -1037,7 +1051,7 @@ async function uploadFiles(fileList, folder, kind, bucket = 'anexos') {
   }
   return out;
 }
-const KIND_LABEL = { nf: 'Nota fiscal', boleto: 'Boleto', pix: 'QR Code Pix', comprovante: 'Comprovante', outro: 'Anexo' };
+const KIND_LABEL = { contrato: 'Contrato', nf: 'Nota fiscal', boleto: 'Boleto', pix: 'QR Code Pix', comprovante: 'Comprovante', outro: 'Anexo' };
 function attachmentList(atts, removable = false) {
   if (!atts.length) return '<div class="muted small">Nenhum anexo.</div>';
   return `<ul class="att-list">${atts.map((a, i) => `<li><button type="button" class="att" data-open="${esc(a.path)}" data-bucket="${esc(a.bucket || 'anexos')}">${/pdf/.test(a.type) ? '📄' : '🖼️'} <b>${KIND_LABEL[a.kind] || 'Anexo'}</b> <span class="muted">${esc(a.name)}</span></button>

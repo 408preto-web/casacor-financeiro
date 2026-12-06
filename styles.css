@@ -839,3 +839,9 @@ button.chip { cursor: pointer; }
 .pend-files li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border: 1px dashed var(--border); border-radius: 10px; }
 .ed-pick { margin-bottom: 6px; }
 .ed-other { max-width: 220px; }
+.ct-del-row { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 6px; margin-bottom: 6px; }
+@media (max-width: 720px) { .ct-del-row { grid-template-columns: 1fr 1fr; } .ct-del-row input[name="d_title"] { grid-column: 1 / -1; } }
+.tx.late { border-left: 3px solid var(--danger, #c0392b); }
+.tx.ct-rec { grid-template-columns: 1fr; gap: 6px; }
+.ct-rec .row-actions { justify-content: flex-start; }
+.ct-rec .row-actions .btn { width: auto; flex: 0 0 auto; }

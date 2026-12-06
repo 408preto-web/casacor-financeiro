@@ -1,0 +1,359 @@
+'use strict';
+
+/* =========================================================
+   Contratos e Recebíveis (por franquia): cota de participação, patrocínio, expositor…
+   - Contrato: cliente, marca, valor, edição, anexo do contrato.
+   - Parcelas a receber: data e valor; marca como recebida (com comprovante); atrasadas em vermelho; cobrança pelo WhatsApp.
+   - Entregas (contrapartidas): o que a CASACOR entrega, por setor e responsável, com prazo.
+   - "Conferência": o app aponta o que falta no contrato (data, assinatura, telefone, entregas…).
+   Quem vê: Administrador e quem tem "Acesso a Contratos" (Equipe). O responsável por uma entrega vê só a dele.
+   Usa as funções e o estado globais de app.js.
+   ========================================================= */
+
+const CT_KINDS = { cota: 'Cota de participação', patrocinio: 'Patrocínio', expositor: 'Expositor / fornecedor', locacao: 'Locação de espaço', outro: 'Outro' };
+const CT_SECTORS = ['Comercial', 'Marketing', 'Obra', 'Administrativo', 'Financeiro', 'Eventos', 'Produção'];
+const cui = { tab: 'receber', edition: '' };
+
+const canContracts = () => !!state.me && (state.me.role === 'admin' || (state.me.can_contracts && ['member', 'payer'].includes(state.me.role)));
+const contractsOn = () => Array.isArray(state.contracts);
+const ctById = (id) => (state.contracts || []).find((c) => c.id === id);
+const ctName = (c) => (c ? c.brand || c.client : '—');
+const rcCents = (r) => (r.status === 'received' && r.received_amount != null ? toCents(r.received_amount) : toCents(r.amount));
+const myDeliverables = () => (state.deliverables || []).filter((d) => d.owner_id === state.me?.user_id);
+const ctSectors = () => [...new Set([...CT_SECTORS, ...(state.deliverables || []).map((d) => d.sector).filter(Boolean)])];
+
+async function loadContracts() {
+  state.contracts = null; state.receivables = []; state.deliverables = [];
+  if (!state.me || ['pending', 'blocked', 'gate'].includes(state.me.role)) return;
+  try {
+    const [cs, rs, ds] = await Promise.all([
+      api.select('contracts', 'select=*&order=created_at.desc'),
+      canContracts() ? api.select('receivables', 'select=*&order=due_date') : Promise.resolve([]),
+      api.select('deliverables', 'select=*&order=due_date.nullslast'),
+    ]);
+    Object.assign(state, { contracts: cs, receivables: rs, deliverables: ds });
+  } catch (e) {
+    if (/não foi configurado/.test(e.message)) { state.contracts = null; } else throw e;
+  }
+}
+
+/* ---------- Situação das parcelas ---------- */
+const openRecs = () => (state.receivables || []).filter((r) => r.status === 'open' && ctById(r.contract_id)?.status !== 'cancelled');
+const lateRecs = () => openRecs().filter((r) => r.due_date < todayISO());
+const soonRecs = (days = 7) => openRecs().filter((r) => r.due_date >= todayISO() && r.due_date <= addDaysISO(todayISO(), days));
+const sumR = (list) => list.reduce((s, r) => s + rcCents(r), 0);
+const lateDays = (r) => Math.max(0, Math.round((Date.parse(todayISO()) - Date.parse(r.due_date)) / 864e5));
+
+/** O que falta/está estranho no contrato — o app orienta quem lança. */
+function contractChecks(c) {
+  const recs = (state.receivables || []).filter((r) => r.contract_id === c.id && r.status !== 'cancelled');
+  const dels = (state.deliverables || []).filter((d) => d.contract_id === c.id);
+  const out = [];
+  if (!c.signed_both) out.push('Contrato ainda <b>não assinado pelas duas partes</b> — peça a assinatura do cliente.');
+  if (!recs.length) out.push('Nenhuma parcela a receber cadastrada.');
+  const tot = recs.reduce((s, r) => s + toCents(r.amount), 0);
+  if (recs.length && toCents(c.total) && tot !== toCents(c.total)) out.push(`A soma das parcelas (${money(tot)}) é diferente do valor do contrato (${money(toCents(c.total))}).`);
+  if (!c.phone) out.push('Sem telefone do cliente — não dá para cobrar pelo WhatsApp.');
+  if (!dels.length) out.push('Nenhuma entrega (contrapartida) cadastrada — o que a CASACOR tem que entregar?');
+  if (dels.some((d) => !d.owner_id)) out.push('Tem entrega sem responsável.');
+  if (dels.some((d) => !d.due_date)) out.push('Tem entrega sem prazo.');
+  if (!(c.attachments || []).length) out.push('Anexe o contrato (PDF ou foto).');
+  if (c.signed_date && recs.some((r) => r.due_date < c.signed_date)) out.push('Tem parcela vencendo antes da data de assinatura — confira as datas.');
+  return out;
+}
+
+/* ---------- Avisos no painel ---------- */
+function contractsPainelAlert() {
+  if (!contractsOn()) return '';
+  const out = [];
+  if (canContracts()) {
+    const late = lateRecs(), soon = soonRecs();
+    if (late.length || soon.length) out.push(`<div class="alerts"><div class="alert ${late.length ? 'danger' : 'info'}"><span class="alert-icon">💼</span><div class="alert-text"><b>A receber:</b> ${late.length ? `<b>${late.length} atrasada(s)</b> (${money(sumR(late))})` : ''}${late.length && soon.length ? ' · ' : ''}${soon.length ? `${soon.length} vence(m) em 7 dias (${money(sumR(soon))})` : ''}<span class="muted"> ${[...late, ...soon].slice(0, 3).map((r) => esc(ctName(ctById(r.contract_id)))).join(', ')}</span></div><button class="btn small" data-goview="contratos">Ver</button></div></div>`);
+  }
+  const mine = myDeliverables().filter((d) => d.status === 'todo');
+  if (mine.length) {
+    const late = mine.filter((d) => d.due_date && d.due_date < todayISO());
+    out.push(`<div class="alerts"><div class="alert ${late.length ? 'danger' : 'info'}"><span class="alert-icon">✅</span><div class="alert-text"><b>Suas entregas de contratos:</b> ${mine.length} a fazer${late.length ? ` · <b>${late.length} atrasada(s)</b>` : ''}</div><button class="btn small" data-goview="contratos" data-gotab="entregas">Ver</button></div></div>`);
+  }
+  return out.join('');
+}
+const contractsBadge = () => (contractsOn() ? (canContracts() ? lateRecs().length + soonRecs(0).length : 0) + myDeliverables().filter((d) => d.status === 'todo' && d.due_date && d.due_date <= todayISO()).length : 0);
+
+/* ---------- Tela ---------- */
+function renderContratos() {
+  if (!contractsOn()) return `<div class="card"><div class="empty"><div style="font-size:44px">💼</div><p>Contratos e recebíveis ainda não foram ativados no banco de dados.<br>Rode o script <b>supabase-contratos.sql</b> no SQL Editor do Supabase.</p></div></div>`;
+  if (!canContracts()) cui.tab = 'entregas';
+  const tabs = canContracts() ? [['receber', '💰 A receber'], ['contratos', '📄 Contratos'], ['entregas', '✅ Entregas']] : [['entregas', '✅ Minhas entregas']];
+  const body = cui.tab === 'contratos' ? ctList() : cui.tab === 'entregas' ? ctDeliverables() : ctReceivables();
+  return `<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${cui.tab === k ? 'active' : ''}" data-cttab="${k}">${l}</button>`).join('')}</div>${body}`;
+}
+
+function recRow(r) {
+  const c = ctById(r.contract_id); const n = (state.receivables || []).filter((x) => x.contract_id === r.contract_id && x.status !== 'cancelled').length;
+  const late = r.status === 'open' && r.due_date < todayISO();
+  return `<li class="tx ${late ? 'late' : ''}" data-ctopen="${r.contract_id}"><div class="tx-icon">${r.status === 'received' ? '✅' : late ? '🔴' : '🗓️'}</div>
+    <div class="tx-main"><div class="tx-title">${esc(ctName(c))} ${r.status === 'received' ? '<span class="badge paid">recebido</span>' : late ? `<span class="badge late">${lateDays(r)} dia(s) de atraso</span>` : ''}</div>
+      <div class="tx-meta">${esc(CT_KINDS[c?.kind] || '')} · parcela ${r.n}/${n}${c?.edition ? ` · edição ${esc(c.edition)}` : ''} · ${r.status === 'received' ? `recebido em ${fmtDate(r.received_at)}` : `vence ${fmtDate(r.due_date)}`}</div></div>
+    <div class="tx-amount ${r.status === 'received' ? 'pos' : late ? 'neg' : ''}">${money(rcCents(r))}</div></li>`;
+}
+
+function ctReceivables() {
+  const late = lateRecs(), soon = soonRecs(7), later = openRecs().filter((r) => r.due_date > addDaysISO(todayISO(), 7));
+  const ed = cui.edition; const inEd = (r) => !ed || ctById(r.contract_id)?.edition === ed;
+  const rec = (state.receivables || []).filter((r) => r.status === 'received' && inEd(r)).sort((a, b) => (b.received_at || '').localeCompare(a.received_at || ''));
+  const totalEd = (state.receivables || []).filter((r) => r.status !== 'cancelled' && inEd(r) && ctById(r.contract_id)?.status !== 'cancelled');
+  const list = (title, l, cls = '') => (l.length ? `<div class="card mt ${cls}"><div class="card-head"><h2>${title}</h2><b>${money(sumR(l))}</b></div><ul class="tx-list">${l.map(recRow).join('')}</ul></div>` : '');
+  return `
+  <div class="grid cols-3">
+    <div class="card stat ${late.length ? 'stat-danger' : ''}"><div class="label">Atrasado</div><div class="value neg">${money(sumR(late))}</div><div class="sub">${late.length} parcela(s)</div></div>
+    <div class="card stat"><div class="label">Próximos 7 dias</div><div class="value">${money(sumR(soon))}</div><div class="sub">${soon.length} parcela(s)</div></div>
+    <div class="card stat"><div class="label">Recebido ${ed ? 'na edição ' + esc(ed) : ''}</div><div class="value pos">${money(sumR(rec))}</div><div class="sub">de ${money(totalEd.reduce((s, r) => s + toCents(r.amount), 0))} em contratos</div></div>
+  </div>
+  <div class="card mt"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button>
+    <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
+  ${list('🔴 Atrasadas', late, 'attention')}
+  ${list('🗓️ Vencem nos próximos 7 dias', soon)}
+  ${list('📅 Depois', later)}
+  ${list('✅ Recebidas', rec.slice(0, 30))}
+  ${!openRecs().length && !rec.length ? '<div class="card mt"><div class="empty"><p>Nenhum recebível ainda.</p><p class="muted">Toque em <b>+ Novo contrato</b> e cadastre o primeiro.</p></div></div>' : ''}`;
+}
+const ctEditions = () => [...new Set((state.contracts || []).map((c) => c.edition).filter(Boolean).concat(state.settings.edition || []))].sort().reverse();
+
+function ctList() {
+  const ed = cui.edition;
+  const list = (state.contracts || []).filter((c) => !ed || c.edition === ed);
+  return `<div class="card"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button>
+    <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
+  <div class="card mt">${list.length ? `<ul class="tx-list">${list.map((c) => {
+    const recs = (state.receivables || []).filter((r) => r.contract_id === c.id && r.status !== 'cancelled');
+    const got = sumR(recs.filter((r) => r.status === 'received')); const tot = recs.reduce((s, r) => s + toCents(r.amount), 0) || toCents(c.total);
+    const checks = contractChecks(c); const late = recs.some((r) => r.status === 'open' && r.due_date < todayISO());
+    const pend = (state.deliverables || []).filter((d) => d.contract_id === c.id && d.status === 'todo').length;
+    return `<li class="tx" data-ctopen="${c.id}"><div class="tx-icon">${c.status === 'cancelled' ? '🚫' : late ? '🔴' : '📄'}</div>
+      <div class="tx-main"><div class="tx-title">${esc(ctName(c))}${c.brand && c.brand !== c.client ? ` <span class="muted small">${esc(c.client)}</span>` : ''} ${c.status === 'cancelled' ? '<span class="badge">cancelado</span>' : ''}</div>
+        <div class="tx-meta">${esc(CT_KINDS[c.kind] || '')}${c.edition ? ` · edição ${esc(c.edition)}` : ''} · recebido ${money(got)} de ${money(tot)}${pend ? ` · ${pend} entrega(s) a fazer` : ''}${checks.length ? ` · <span class="neg">⚠️ ${checks.length} ponto(s) a conferir</span>` : ''}</div></div>
+      <div class="tx-amount">${money(toCents(c.total))}</div></li>`;
+  }).join('')}</ul>` : '<div class="empty"><p>Nenhum contrato.</p></div>'}</div>`;
+}
+
+function ctDeliverables() {
+  const mineOnly = !canContracts() || cui.mine;
+  const list = (state.deliverables || []).filter((d) => (!mineOnly || d.owner_id === state.me.user_id) && ctById(d.contract_id)?.status !== 'cancelled');
+  const by = {}; list.forEach((d) => (by[d.sector || 'Sem setor'] ||= []).push(d));
+  const row = (d) => { const c = ctById(d.contract_id); const late = d.status === 'todo' && d.due_date && d.due_date < todayISO();
+    return `<li class="tx ${late ? 'late' : ''}"><label class="check" style="margin-right:8px"><input type="checkbox" data-deldone="${d.id}" ${d.status === 'done' ? 'checked' : ''}><span></span></label>
+      <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}</div>
+        <div class="tx-meta">${esc(ctName(c))} · ${d.owner_id ? esc(memberName(d.owner_id)) : '<span class="neg">sem responsável</span>'}${d.due_date ? ` · ${late ? '<b class="neg">' : ''}prazo ${fmtDate(d.due_date)}${late ? '</b>' : ''}` : ''}${d.status === 'done' ? ` · feito ${fmtDate(d.done_at)}` : ''}</div></div>
+      ${canContracts() ? `<button class="btn small" data-ctopen="${d.contract_id}">Contrato</button>` : ''}</li>`; };
+  return `${canContracts() ? `<div class="card"><label class="check"><input type="checkbox" id="ctMine" ${cui.mine ? 'checked' : ''}><span>Só as minhas</span></label></div>` : ''}
+  ${Object.keys(by).sort().map((s) => `<div class="card mt"><h2>${esc(s)}</h2><ul class="tx-list">${by[s].sort((a, b) => (a.status > b.status ? 1 : a.status < b.status ? -1 : (a.due_date || '9').localeCompare(b.due_date || '9'))).map(row).join('')}</ul></div>`).join('')
+  || '<div class="card mt"><div class="empty"><p>Nenhuma entrega.</p></div></div>'}`;
+}
+
+/* ---------- Novo / editar contrato ---------- */
+function openContractForm(c) {
+  const isEdit = !!c;
+  const x = c || { kind: 'cota', edition: state.settings.edition || '', client: '', brand: '', cnpj: '', contact: '', phone: '', email: '', total: 0, pay_info: '', signed_date: todayISO(), signed_both: false, notes: '' };
+  const team = state.members.filter((m) => !['pending', 'blocked', 'gate'].includes(m.role));
+  const memberOpts = (sel) => `<option value="">— responsável —</option>${team.map((m) => `<option value="${m.user_id}" ${sel === m.user_id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}`;
+  const delRow = (d = {}) => `<div class="ct-del-row"><input name="d_title" placeholder="O que a CASACOR entrega (ex.: enviar o selo)" value="${esc(d.title || '')}">
+    <input name="d_sector" list="ctSectors" placeholder="Setor" value="${esc(d.sector || '')}"><select name="d_owner">${memberOpts(d.owner_id)}</select><input type="date" name="d_due" value="${d.due_date || ''}"></div>`;
+  openModal(`<h2>${isEdit ? 'Editar contrato' : '📄 Novo contrato'}</h2>
+    <div class="form-grid">
+      <label class="field"><span>Tipo</span><select name="kind">${Object.entries(CT_KINDS).map(([k, l]) => `<option value="${k}" ${x.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <div class="field"><span>Edição</span><div class="chips-select">${editionChoices(x.edition).map((e) => `<label class="chip-opt"><input type="radio" name="edition" value="${esc(e)}" ${String(x.edition) === e ? 'checked' : ''}><span>${esc(e)}</span></label>`).join('')}</div></div>
+      <label class="field full"><span>Cliente (razão social) *</span><input name="client" value="${esc(x.client)}" required placeholder="Ex.: PEDROSA DESIGN LTDA"></label>
+      <label class="field"><span>Marca</span><input name="brand" value="${esc(x.brand)}" placeholder="Ex.: Bier Design"></label>
+      <label class="field"><span>CNPJ</span><input name="cnpj" value="${esc(x.cnpj)}" inputmode="numeric"></label>
+      <label class="field"><span>Contato (pessoa)</span><input name="contact" value="${esc(x.contact)}"></label>
+      <label class="field"><span>Telefone / WhatsApp</span><input name="phone" value="${esc(x.phone)}" inputmode="tel" placeholder="(85) 99999-9999"></label>
+      <label class="field full"><span>E-mail</span><input name="email" type="email" value="${esc(x.email)}"></label>
+      <label class="field"><span>Valor total do contrato (R$) *</span><input class="amount-input" name="total" inputmode="decimal" value="${toCents(x.total) ? centsToInput(toCents(x.total)) : ''}" required></label>
+      <label class="field"><span>Data da assinatura</span><input type="date" name="signed_date" value="${x.signed_date || ''}"></label>
+      <label class="check full"><input type="checkbox" name="signed_both" ${x.signed_both ? 'checked' : ''}><span>Assinado pelas <b>duas partes</b> (CASACOR e cliente)</span></label>
+      <label class="field full"><span>Como o cliente paga</span><input name="pay_info" value="${esc(x.pay_info)}" placeholder="Ex.: Pix casacorceara@casacorceara.com.br · boleto · transferência"></label>
+      ${isEdit ? '' : `<div class="field full pay-section"><span class="pay-title">💰 Parcelas a receber</span></div>
+      <label class="field"><span>Quantas parcelas</span><input type="number" name="n_parc" min="1" max="36" value="1"></label>
+      <label class="field"><span>Vencimento da 1ª</span><input type="date" name="first_due" value="${todayISO()}" required></label>
+      <label class="field"><span>Intervalo</span><select name="interval"><option value="month">Todo mês, no mesmo dia</option><option value="15">A cada 15 dias</option><option value="30">A cada 30 dias</option><option value="7">A cada 7 dias</option></select></label>
+      <div class="field full" id="ctParcPrev"></div>
+      <div class="field full pay-section"><span class="pay-title">📦 O que a CASACOR entrega (contrapartidas)</span></div>
+      <div class="field full" id="ctDels">${delRow()}</div>
+      <div class="field full"><button type="button" class="btn small" id="ctAddDel">+ entrega</button></div>`}
+      <label class="field full"><span>Observações</span><textarea name="notes" rows="2">${esc(x.notes)}</textarea></label>
+      ${isEdit ? '' : '<label class="field full"><span>Contrato (PDF ou foto)</span><input type="file" name="ct_file" accept="application/pdf,image/*" multiple></label>'}
+    </div>
+    <datalist id="ctSectors">${ctSectors().map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Salvar</button></div>`,
+  async (action, fd) => {
+    const total = parseMoney(fd.get('total'));
+    if (!String(fd.get('client') || '').trim()) { toast('Informe o cliente'); return false; }
+    if (total <= 0) { toast('Informe o valor do contrato'); return false; }
+    const data = { kind: fd.get('kind'), edition: String(fd.get('edition') || ''), client: fd.get('client').trim(), brand: fd.get('brand').trim(), cnpj: fd.get('cnpj').trim(),
+      contact: fd.get('contact').trim(), phone: fd.get('phone').trim(), email: fd.get('email').trim(), total: total / 100, pay_info: fd.get('pay_info').trim(),
+      signed_date: fd.get('signed_date') || null, signed_both: fd.get('signed_both') === 'on', notes: fd.get('notes').trim() };
+    if (isEdit) {
+      await api.update('contracts', `id=eq.${c.id}`, data);
+      toast('Contrato atualizado'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(c.id), 0); return;
+    }
+    const id = uuid();
+    const files = $('[name="ct_file"]', modalForm).files;
+    const attachments = files.length ? await uploadFiles(files, `contratos/${id}`, 'contrato') : [];
+    await api.insert('contracts', { id, ...data, attachments });
+    const parcs = parcelPlan(total, Number(fd.get('n_parc') || 1), fd.get('first_due'), fd.get('interval'));
+    await api.insert('receivables', parcs.map((p, i) => ({ contract_id: id, n: i + 1, amount: p.cents / 100, due_date: p.due })));
+    const titles = fd.getAll('d_title'), sectors = fd.getAll('d_sector'), owners = fd.getAll('d_owner'), dues = fd.getAll('d_due');
+    const dels = titles.map((t, i) => ({ contract_id: id, title: String(t).trim(), sector: String(sectors[i] || '').trim(), owner_id: owners[i] || null, due_date: dues[i] || null })).filter((d) => d.title);
+    if (dels.length) await api.insert('deliverables', dels);
+    toast('📄 Contrato cadastrado ✅'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(id), 0);
+  }, () => {
+    if (isEdit) return;
+    const prev = () => {
+      const total = parseMoney($('[name="total"]', modalForm).value); const n = Number($('[name="n_parc"]', modalForm).value || 1);
+      const p = parcelPlan(total, n, $('[name="first_due"]', modalForm).value, $('[name="interval"]', modalForm).value);
+      $('#ctParcPrev').innerHTML = total > 0 && p.length ? `<small class="muted">${p.map((x, i) => `${i + 1}ª ${money(x.cents)} em ${fmtDate(x.due)}`).join(' · ')}</small>` : '';
+    };
+    $$('[name="total"], [name="n_parc"], [name="first_due"], [name="interval"]', modalForm).forEach((el) => { el.addEventListener('input', prev); el.addEventListener('change', prev); }); prev();
+    $('#ctAddDel').addEventListener('click', () => $('#ctDels').insertAdjacentHTML('beforeend', delRow()));
+  });
+}
+/** Divide o valor em parcelas (o centavo que sobra vai na 1ª). */
+function parcelPlan(totalCents, n, first, interval) {
+  if (!first || !totalCents || n < 1) return [];
+  const per = Math.floor(totalCents / n), rest = totalCents - per * n;
+  return Array.from({ length: n }, (_, i) => ({ cents: per + (i === 0 ? rest : 0),
+    due: interval === 'month' ? addMonthsISO(first, i) : addDaysISO(first, i * Number(interval || 30)) }));
+}
+
+/* ---------- Detalhe do contrato ---------- */
+function openContract(id) {
+  const c = ctById(id); if (!c) return;
+  const recs = (state.receivables || []).filter((r) => r.contract_id === id && r.status !== 'cancelled').sort((a, b) => a.n - b.n);
+  const dels = (state.deliverables || []).filter((d) => d.contract_id === id);
+  const checks = canContracts() ? contractChecks(c) : [];
+  const got = sumR(recs.filter((r) => r.status === 'received'));
+  openModal(`<h2>📄 ${esc(ctName(c))}</h2>
+    <p class="muted" style="margin-top:-6px">${esc(c.client)}${c.cnpj ? ` · CNPJ ${esc(c.cnpj)}` : ''} · ${esc(CT_KINDS[c.kind] || '')}${c.edition ? ` · edição ${esc(c.edition)}` : ''} · ${esc(unitName())}</p>
+    ${checks.length ? `<div class="alert danger" style="margin-bottom:10px"><span class="alert-icon">🧐</span><div class="alert-text"><b>Conferência — falta ou precisa ver:</b><ul style="margin:4px 0 0;padding-left:18px">${checks.map((t) => `<li>${t}</li>`).join('')}</ul></div></div>`
+      : canContracts() ? '<div class="alert info" style="margin-bottom:10px"><span class="alert-icon">✅</span><div class="alert-text">Contrato completo: assinado, parcelas, entregas com responsável e prazo, e o contrato anexado.</div></div>' : ''}
+    ${canContracts() ? `<dl class="detail-list">
+      <dt>Valor</dt><dd><b>${money(toCents(c.total))}</b> · recebido ${money(got)}</dd>
+      ${c.contact || c.phone || c.email ? `<dt>Contato</dt><dd>${esc(c.contact)}${c.phone ? ` · <a href="${ctWa(c.phone)}" target="_blank" rel="noopener">📱 ${esc(c.phone)}</a>` : ''}${c.email ? ` · ${esc(c.email)}` : ''}</dd>` : ''}
+      ${c.pay_info ? `<dt>Pagamento</dt><dd>${esc(c.pay_info)}</dd>` : ''}
+      <dt>Assinatura</dt><dd>${c.signed_date ? fmtDate(c.signed_date) : '—'} · ${c.signed_both ? '✅ assinado pelas duas partes' : '<span class="neg">falta assinatura do cliente</span>'}</dd>
+      ${c.notes ? `<dt>Observações</dt><dd>${esc(c.notes)}</dd>` : ''}
+    </dl>
+    <h3 class="sub-h">💰 Parcelas</h3>
+    <ul class="tx-list">${recs.map((r) => { const late = r.status === 'open' && r.due_date < todayISO();
+      return `<li class="tx ct-rec ${late ? 'late' : ''}"><div class="tx-main"><div class="tx-title">${r.n}ª parcela · ${money(rcCents(r))} ${r.status === 'received' ? '<span class="badge paid">recebido</span>' : late ? `<span class="badge late">${lateDays(r)} dia(s) de atraso</span>` : ''}</div>
+        <div class="tx-meta">${r.status === 'received' ? `recebido em ${fmtDate(r.received_at)}` : `vence ${fmtDate(r.due_date)}`}${r.notes ? ' · ' + esc(r.notes) : ''}${(r.attachments || []).length ? ' · 📎 comprovante' : ''}</div></div>
+        <div class="row-actions">${r.status === 'open' ? `<button type="button" class="btn small primary" data-rcvok="${r.id}">✅ Recebido</button>${c.phone ? `<button type="button" class="btn small wa-btn" data-rcvwa="${r.id}">📲 Cobrar</button>` : ''}` : `<button type="button" class="btn small" data-rcvundo="${r.id}">Desfazer</button>`}<button type="button" class="btn small" data-rcvedit="${r.id}">Editar</button></div></li>`; }).join('') || '<li class="muted">Nenhuma parcela.</li>'}</ul>
+    <button type="button" class="btn small" id="rcvAdd">+ parcela</button>` : ''}
+    <h3 class="sub-h">📦 Entregas da CASACOR</h3>
+    <ul class="tx-list">${dels.map((d) => `<li class="tx"><label class="check" style="margin-right:8px"><input type="checkbox" data-deldone="${d.id}" ${d.status === 'done' ? 'checked' : ''}><span></span></label>
+      <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}</div>
+      <div class="tx-meta">${esc(d.sector || 'sem setor')} · ${d.owner_id ? esc(memberName(d.owner_id)) : '<span class="neg">sem responsável</span>'}${d.due_date ? ` · prazo ${fmtDate(d.due_date)}` : ' · <span class="neg">sem prazo</span>'}</div></div>
+      ${canContracts() ? `<button type="button" class="btn small" data-deledit="${d.id}">Editar</button>` : ''}</li>`).join('') || '<li class="muted">Nenhuma entrega.</li>'}</ul>
+    ${canContracts() ? `<button type="button" class="btn small" id="delAdd">+ entrega</button>
+    <h3 class="sub-h">📎 Contrato e anexos</h3><div id="ctAtts">${attachmentList(c.attachments || [])}</div>
+    <label class="btn small file-btn">📎 Anexar contrato / documento<input type="file" id="ctAttIn" accept="application/pdf,image/*" multiple hidden></label>` : ''}
+    <div class="modal-actions">${canContracts() ? `<button type="button" class="btn danger" id="ctCancel">${c.status === 'cancelled' ? 'Reativar' : 'Cancelar contrato'}</button>` : ''}<span class="spacer"></span>
+      <button class="btn" value="cancel" formnovalidate>Fechar</button>${canContracts() ? '<button type="button" class="btn primary" id="ctEdit">Editar dados</button>' : ''}</div>`,
+  () => {}, () => {
+    const reopen = async (msg) => { if (msg) toast(msg); await loadAll({ quiet: true }); render(); openContract(id); };
+    bindAttachments(modalForm);
+    $$('[data-deldone]', modalForm).forEach((cb) => cb.addEventListener('change', async () => { await setDelDone(cb.dataset.deldone, cb.checked); reopen(); }));
+    $('#ctEdit')?.addEventListener('click', () => openContractForm(c));
+    $('#ctCancel')?.addEventListener('click', async () => { if (!confirm(c.status === 'cancelled' ? 'Reativar este contrato?' : 'Cancelar este contrato? As parcelas em aberto deixam de ser cobradas.')) return; await api.update('contracts', `id=eq.${id}`, { status: c.status === 'cancelled' ? 'active' : 'cancelled' }); reopen(c.status === 'cancelled' ? 'Contrato reativado' : 'Contrato cancelado'); });
+    $('#ctAttIn')?.addEventListener('change', async (e) => { const atts = await uploadFiles(e.target.files, `contratos/${id}`, 'contrato'); await api.update('contracts', `id=eq.${id}`, { attachments: [...(c.attachments || []), ...atts] }); reopen('Anexado ✅'); });
+    $$('[data-rcvok]', modalForm).forEach((b) => b.addEventListener('click', () => openReceive(recs.find((r) => r.id === b.dataset.rcvok), c)));
+    $$('[data-rcvundo]', modalForm).forEach((b) => b.addEventListener('click', async () => { if (!confirm('Voltar esta parcela para "a receber"?')) return; await api.update('receivables', `id=eq.${b.dataset.rcvundo}`, { status: 'open', received_at: null, received_amount: null }); reopen(); }));
+    $$('[data-rcvwa]', modalForm).forEach((b) => b.addEventListener('click', () => window.open(ctCobranca(recs.find((r) => r.id === b.dataset.rcvwa), c), '_blank', 'noopener')));
+    $$('[data-rcvedit]', modalForm).forEach((b) => b.addEventListener('click', () => openRecForm(c, recs.find((r) => r.id === b.dataset.rcvedit))));
+    $('#rcvAdd')?.addEventListener('click', () => openRecForm(c));
+    $$('[data-deledit]', modalForm).forEach((b) => b.addEventListener('click', () => openDelForm(c, dels.find((d) => d.id === b.dataset.deledit))));
+    $('#delAdd')?.addEventListener('click', () => openDelForm(c));
+  });
+}
+async function setDelDone(id, done) {
+  await api.update('deliverables', `id=eq.${id}`, { status: done ? 'done' : 'todo', done_at: done ? todayISO() : null });
+  toast(done ? 'Entrega feita ✅' : 'Entrega voltou para "a fazer"');
+}
+
+const ctWa = (phone) => { const d = String(phone || '').replace(/\D/g, ''); return `https://wa.me/${d.length <= 11 ? '55' + d : d}`; };
+function ctCobranca(r, c) {
+  const late = r.due_date < todayISO();
+  const msg = `Olá${c.contact ? ', ' + c.contact.split(' ')[0] : ''}! Tudo bem? Aqui é da CASACOR ${unitName()}.\n\n`
+    + `${late ? 'Consta em aberto' : 'Lembrando'} a ${r.n}ª parcela do contrato ${ctName(c)} (${CT_KINDS[c.kind] || 'contrato'}${c.edition ? ' ' + c.edition : ''}), no valor de ${money(toCents(r.amount))}, com vencimento em ${fmtDate(r.due_date)}.\n`
+    + (c.pay_info ? `Pagamento: ${c.pay_info}\n` : '') + `\nSe já pagou, por favor desconsidere e nos envie o comprovante. Obrigado!`;
+  return `${ctWa(c.phone)}?text=${encodeURIComponent(msg)}`;
+}
+
+function openReceive(r, c) {
+  openModal(`<h2>✅ Recebido — ${esc(ctName(c))}</h2><p class="muted" style="margin-top:-6px">${r.n}ª parcela · vencimento ${fmtDate(r.due_date)}</p>
+    <div class="form-grid">
+      <label class="field"><span>Valor recebido (R$)</span><input class="amount-input" name="amount" inputmode="decimal" value="${centsToInput(toCents(r.amount))}" required></label>
+      <label class="field"><span>Data do recebimento</span><input type="date" name="received_at" value="${todayISO()}" required></label>
+      <label class="field full"><span>Comprovante (opcional)</span><input type="file" name="rc_file" accept="application/pdf,image/*" multiple></label>
+      <label class="field full"><span>Observação</span><input name="notes" value="${esc(r.notes || '')}"></label>
+    </div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Confirmar recebimento</button></div>`,
+  async (action, fd) => {
+    const cents = parseMoney(fd.get('amount')); if (cents <= 0) { toast('Informe o valor'); return false; }
+    const files = $('[name="rc_file"]', modalForm).files;
+    const atts = files.length ? await uploadFiles(files, `contratos/${c.id}`, 'comprovante') : [];
+    await api.update('receivables', `id=eq.${r.id}`, { status: 'received', received_at: fd.get('received_at'), received_amount: cents / 100, notes: fd.get('notes').trim(), attachments: [...(r.attachments || []), ...atts] });
+    toast(`Recebido ${money(cents)} ✅`); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(c.id), 0);
+  });
+}
+
+function openRecForm(c, r) {
+  const n = (state.receivables || []).filter((x) => x.contract_id === c.id && x.status !== 'cancelled').length;
+  openModal(`<h2>${r ? `Editar ${r.n}ª parcela` : '+ Parcela'} — ${esc(ctName(c))}</h2>
+    <div class="form-grid">
+      <label class="field"><span>Valor (R$)</span><input class="amount-input" name="amount" inputmode="decimal" value="${r ? centsToInput(toCents(r.amount)) : ''}" required></label>
+      <label class="field"><span>Vencimento</span><input type="date" name="due_date" value="${r?.due_date || todayISO()}" required></label>
+    </div>
+    <div class="modal-actions">${r ? '<button class="btn danger" value="del" formnovalidate>Excluir parcela</button>' : ''}<span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Salvar</button></div>`,
+  async (action, fd) => {
+    if (action === 'del') { if (!confirm('Excluir esta parcela?')) return false; await api.remove('receivables', `id=eq.${r.id}`); }
+    else {
+      const cents = parseMoney(fd.get('amount')); if (cents <= 0) { toast('Informe o valor'); return false; }
+      if (r) await api.update('receivables', `id=eq.${r.id}`, { amount: cents / 100, due_date: fd.get('due_date') });
+      else await api.insert('receivables', { contract_id: c.id, n: n + 1, amount: cents / 100, due_date: fd.get('due_date') });
+    }
+    await loadAll({ quiet: true }); render(); setTimeout(() => openContract(c.id), 0);
+  });
+}
+
+function openDelForm(c, d) {
+  const team = state.members.filter((m) => !['pending', 'blocked', 'gate'].includes(m.role));
+  openModal(`<h2>${d ? 'Editar entrega' : '+ Entrega'} — ${esc(ctName(c))}</h2>
+    <div class="form-grid">
+      <label class="field full"><span>O que a CASACOR entrega *</span><input name="title" value="${esc(d?.title || '')}" required></label>
+      <label class="field"><span>Setor</span><input name="sector" list="ctSectors2" value="${esc(d?.sector || '')}"></label>
+      <label class="field"><span>Responsável</span><select name="owner"><option value="">—</option>${team.map((m) => `<option value="${m.user_id}" ${d?.owner_id === m.user_id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
+      <label class="field"><span>Prazo</span><input type="date" name="due" value="${d?.due_date || ''}"></label>
+      <label class="field full"><span>Observação</span><input name="notes" value="${esc(d?.notes || '')}"></label>
+    </div>
+    <datalist id="ctSectors2">${ctSectors().map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
+    <div class="modal-actions">${d ? '<button class="btn danger" value="del" formnovalidate>Excluir</button>' : ''}<span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Salvar</button></div>`,
+  async (action, fd) => {
+    if (action === 'del') { if (!confirm('Excluir esta entrega?')) return false; await api.remove('deliverables', `id=eq.${d.id}`); }
+    else {
+      const row = { title: fd.get('title').trim(), sector: fd.get('sector').trim(), owner_id: fd.get('owner') || null, due_date: fd.get('due') || null, notes: fd.get('notes').trim() };
+      if (!row.title) { toast('Diga o que é a entrega'); return false; }
+      if (d) await api.update('deliverables', `id=eq.${d.id}`, row); else await api.insert('deliverables', { contract_id: c.id, ...row });
+    }
+    await loadAll({ quiet: true }); render(); setTimeout(() => openContract(c.id), 0);
+  });
+}
+
+function bindContratos(v) {
+  $$('[data-cttab]', v).forEach((b) => b.addEventListener('click', () => { cui.tab = b.dataset.cttab; render(); }));
+  $$('#ctNew', v).forEach((b) => b.addEventListener('click', () => openContractForm()));
+  $('#ctEd', v)?.addEventListener('change', (e) => { cui.edition = e.target.value; render(); });
+  $('#ctMine', v)?.addEventListener('change', (e) => { cui.mine = e.target.checked; render(); });
+  $$('[data-ctopen]', v).forEach((el) => el.addEventListener('click', (e) => { if (e.target.closest('input,label')) return; openContract(el.dataset.ctopen); }));
+  $$('[data-deldone]', v).forEach((cb) => cb.addEventListener('change', async () => { try { await setDelDone(cb.dataset.deldone, cb.checked); } catch (e) { toast(e.message); } await loadAll({ quiet: true }); render(); }));
+}
