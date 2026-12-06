@@ -586,7 +586,12 @@ function openReadContract(pages = []) {
       try {
         const files = [];
         for (const f0 of pages) { let f = await prepareFile(f0); if (/^image\//.test(f.type) && !/jpeg|png|webp|gif/.test(f.type)) f = await toJpeg(f); files.push({ type: /pdf/i.test(f.type) ? 'application/pdf' : f.type || 'image/jpeg', data: await fileToB64(f) }); }
-        const r = await fetch(`${cfg().url}/functions/v1/contratos-ler`, { method: 'POST', headers: { apikey: cfg().key, Authorization: `Bearer ${await api.token()}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ files }) });
+        const hdr = { apikey: cfg().key, Authorization: `Bearer ${await api.token()}`, 'Content-Type': 'application/json' }, body = JSON.stringify({ files });
+        let r;
+        for (const nm of ['contratos-ler', 'Contratos-ler']) { // o nome da função no Supabase pode ter sido criado com maiúscula
+          r = await fetch(`${cfg().url}/functions/v1/${nm}`, { method: 'POST', headers: hdr, body });
+          if (r.status !== 404) break;
+        }
         if (r.status === 404) throw new Error('A leitura automática ainda não foi ligada no Supabase (função "contratos-ler"). Enquanto isso, use 📋 Colar texto.');
         const j = await r.json().catch(() => ({}));
         if (!r.ok || !j.ok) throw new Error(j.error || 'Não consegui ler o contrato.');
