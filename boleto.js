@@ -47,20 +47,28 @@ function findBoletoInText(text) {
   for (const m of raw.matchAll(/(\d{5}[.\s]?\d{5}\s+\d{5}[.\s]?\d{6}\s+\d{5}[.\s]?\d{6}\s+\d\s+\d{14})/g)) cands.push(onlyNum(m[1]));
   for (const m of raw.matchAll(/(8\d{10}[\s-]?\d[\s.]+\d{11}[\s-]?\d[\s.]+\d{11}[\s-]?\d[\s.]+\d{11}[\s-]?\d)/g)) cands.push(onlyNum(m[1]));
   const parsed = cands.map(parseBoleto).filter(Boolean);
-  return parsed.find((p) => p.ok) || parsed[0] || null;
+  const full = parsed.find((p) => p.ok) || parsed[0];
+  if (full) return full;
+  // só o final da linha digitável saiu legível ("… 05006.016496 7 12940000056861"): fator de vencimento (4) + valor (10)
+  for (const m of raw.matchAll(/(?<![\d.])\d\s+(\d{4})(\d{10})(?!\d)/g)) {
+    const f = Number(m[1]), cents = Number(m[2]); if (f < 1000 || !cents || cents > 1e10) continue;
+    const due = fatorToDate(f); if (Math.abs(dateDiffDays(due, todayISO())) > 400) continue;
+    return { kind: 'bancario', linha: '', ok: false, partial: true, due, cents };
+  }
+  return null;
 }
 
 /* Leitor de códigos (código de barras do boleto e QR Code) que funciona também no iPhone/iPad,
    com a foto em qualquer posição (ZXing compilado para o navegador). */
 const ZXW_VER = '2.2.4';
 const ZXW = `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXW_VER}/dist/iife/reader/index.js`;
-async function zxw() {
-  await loadScriptOnce(ZXW);
-  if (!zxw.ready) {
-    ZXingWASM.prepareZXingModule({ overrides: { locateFile: (p, pre) => (p.endsWith('.wasm') ? `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXW_VER}/dist/reader/${p}` : pre + p) } });
-    zxw.ready = true;
-  }
-  return ZXingWASM;
+function zxw() { // carrega uma vez só (o QR e o código de barras são lidos ao mesmo tempo)
+  zxw.p ||= (async () => {
+    await loadScriptOnce(ZXW);
+    await ZXingWASM.prepareZXingModule({ overrides: { locateFile: (p, pre) => (p.endsWith('.wasm') ? `https://cdn.jsdelivr.net/npm/zxing-wasm@${ZXW_VER}/dist/reader/${p}` : pre + p) }, fireImmediately: true });
+    return ZXingWASM;
+  })().catch((e) => { zxw.p = null; throw e; });
+  return zxw.p;
 }
 /** Lê códigos da foto/PDF. formats: ['ITF'] (boleto) ou ['QRCode'] (Pix). Tenta a foto inteira e, se preciso, em tamanho maior. */
 async function readCodes(file, formats) {
@@ -101,7 +109,7 @@ async function readBoletoFile(file) {
 function applyBoleto(b, text = '') {
   const f = modalForm; const filled = [];
   const radio = $('[name="method"][value="boleto"]', f); if (radio && !radio.checked) { radio.checked = true; radio.dispatchEvent(new Event('change', { bubbles: true })); }
-  const code = $('[name="boleto_code"]', f); if (code) { code.value = fmtLinha(b.linha); filled.push('código'); }
+  const code = $('[name="boleto_code"]', f); if (code && b.linha) { code.value = fmtLinha(b.linha); filled.push('código'); }
   if (b.cents > 0) { const a = $('[name="amount"]', f); a.value = centsToInput(b.cents); a.dispatchEvent(new Event('input', { bubbles: true })); filled.push(`valor ${money(b.cents)}`); }
   if (b.due) {
     const c = $('[name="term"][value="custom"]', f); if (c) c.checked = true;
@@ -194,13 +202,14 @@ function parsePixGuide(text) {
     if (Number(m) < 1 || Number(m) > 12 || Number(d) < 1 || Number(d) > 31) return '';
     let iso = toISO(d, m, y); const lo = addDaysISO(todayISO(), -60), hi = addDaysISO(todayISO(), 400);
     if (iso >= lo && iso <= hi) return iso;
-    if (/^20\d\d$/.test(y)) { const cy = todayISO().slice(0, 4); for (const yy of [cy, String(Number(cy) + 1)]) { iso = toISO(d, m, yy); if (iso >= lo && iso <= hi) return iso; } }
+    if (/^20\d\d$/.test(y) && Math.abs(Number(y) - Number(todayISO().slice(0, 4))) >= 2) { const cy = todayISO().slice(0, 4); for (const yy of [cy, String(Number(cy) + 1)]) { iso = toISO(d, m, yy); if (iso >= lo && iso <= hi) return iso; } }
     return '';
   };
   let dueLabeled = false;
   for (const m of t.matchAll(/(?:pagar\s*(?:este\s*documento\s*)?ate|pague\s*ate|vencimento|venc\.?|data\s*limite|valid[oa]\s*ate|data\s*de\s*validade|data\s*para\s*pagamento)/g)) {
     const after = t.slice(m.index + m[0].length, m.index + m[0].length + 160);
-    for (const d of after.matchAll(/(?<!\d)(\d{2})\/(\d{2})\/(\d{4})/g)) { const iso = plaus(d[1], d[2], d[3]); if (iso) { due = iso; dueLabeled = true; break; } }
+    // aceita o ano quebrado pela leitura da foto (ex.: "18/12/ 20/26")
+    for (const d of after.matchAll(/(?<!\d)(\d{2})\/(\d{2})\/\s?(\d{2})[\s/]{0,2}(\d{2})(?!\d)/g)) { const iso = plaus(d[1], d[2], d[3] + d[4]); if (iso) { due = iso; dueLabeled = true; break; } }
     if (due) break;
   }
   if (!due) { // sem rótulo: a data mais adiante (a de geração/emissão da guia vem antes do vencimento)
@@ -219,7 +228,7 @@ async function readRotated(file, firstText, good) {
   file._rotTried = true;
   const score = (t) => { const n = normR(t); const g = parsePixGuide(t); return ['pagar', 'valor', 'total', 'vencimento', 'fgts', 'guia', 'recolher', 'pix', 'empregador', 'pagamento', 'comprovante', 'transferencia', 'beneficiario'].filter((w) => n.includes(w)).length + (g.cents ? 2 : 0) + (g.dueLabeled ? 3 : g.due ? 1 : 0) + (good && good(t) ? 10 : 0); };
   let best = firstText, bestScore = score(firstText);
-  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file)); const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file)); const k = Math.min(2, 2600 / Math.max(bmp.width, bmp.height));
   for (const ang of [90, -90, 180]) {
     const side = ang !== 180;
     const cv = document.createElement('canvas'); cv.width = Math.round((side ? bmp.height : bmp.width) * k); cv.height = Math.round((side ? bmp.width : bmp.height) * k);
@@ -274,7 +283,11 @@ function bindBoletoScan() {
       }
       if (info) {
         const filled = applyBoleto(info, text);
-        hint.innerHTML = `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
+        // quem recebe: se não saiu no texto, usa o nome do QR Code Pix impresso no boleto (boleto híbrido)
+        const sup = $('[name="supplier"]', modalForm);
+        if (sup && !sup.value) { const q = await qrP; if (q?.name) { sup.value = q.name; sup.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`beneficiário ${q.name}`); } }
+        hint.innerHTML = info.partial ? `✅ Boleto lido: ${filled.map(esc).join(' · ')}. <b>Confira.</b> O código completo não saiu nítido na foto — a foto fica anexada (se for pagar pelo código, cole ou digite).`
+          : `✅ Boleto lido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — <b>confira os números</b>, a foto pode ter saído com erro'}.`;
         return;
       }
       const q = await qrP; let g = parsePixGuide(text);
