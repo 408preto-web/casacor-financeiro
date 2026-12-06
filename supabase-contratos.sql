@@ -125,3 +125,11 @@ begin
   return new;
 end;
 $$;
+
+-- Entregas dos dois lados: o que a CASACOR entrega (benefícios do cliente) e o que o cliente tem que entregar
+alter table public.deliverables add column if not exists party text not null default 'casacor';
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'deliverables_party_check') then
+    alter table public.deliverables add constraint deliverables_party_check check (party in ('casacor', 'cliente'));
+  end if;
+end $$;
