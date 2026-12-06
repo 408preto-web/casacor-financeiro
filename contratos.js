@@ -122,7 +122,7 @@ function ctReceivables() {
     <div class="card stat"><div class="label">Próximos 7 dias</div><div class="value">${money(sumR(soon))}</div><div class="sub">${soon.length} parcela(s)</div></div>
     <div class="card stat"><div class="label">Recebido ${ed ? 'na edição ' + esc(ed) : ''}</div><div class="value pos">${money(sumR(rec))}</div><div class="sub">de ${money(totalEd.reduce((s, r) => s + toCents(r.amount), 0))} em contratos</div></div>
   </div>
-  <div class="card mt"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Colar contrato lido pelo Claude</button><button class="btn" id="ctXls">📊 Planilha</button>
+  <div class="card mt"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Ler contrato</button><button class="btn" id="ctXls">📊 Planilha</button>
     <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
   ${list('🔴 Atrasadas', late, 'attention')}
   ${list('🗓️ Vencem nos próximos 7 dias', soon)}
@@ -135,7 +135,7 @@ const ctEditions = () => [...new Set((state.contracts || []).map((c) => c.editio
 function ctList() {
   const ed = cui.edition;
   const list = (state.contracts || []).filter((c) => !ed || c.edition === ed);
-  return `<div class="card"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Colar contrato lido pelo Claude</button><button class="btn" id="ctXls">📊 Planilha</button>
+  return `<div class="card"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Ler contrato</button><button class="btn" id="ctXls">📊 Planilha</button>
     <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
   <div class="card mt">${list.length ? `<ul class="tx-list">${list.map((c) => {
     const recs = (state.receivables || []).filter((r) => r.contract_id === c.id && r.status !== 'cancelled');
@@ -402,7 +402,7 @@ function bindContratos(v) {
    Aqui: cola → confere o resumo → cadastra contrato, parcelas, benefícios e obrigações do cliente. */
 function parseClaudeContract(txt) {
   const t = String(txt || ''); const a = t.indexOf('{'), b = t.lastIndexOf('}');
-  if (a < 0 || b <= a) throw new Error('Não achei os dados do contrato no texto colado. Copie o bloco inteiro que o Claude mandou.');
+  if (a < 0 || b <= a) throw new Error('Não achei os dados do contrato no texto colado. Copie o bloco inteiro do contrato lido.');
   let j; try { j = JSON.parse(t.slice(a, b + 1)); } catch { throw new Error('O texto colado está incompleto. Copie de novo o bloco inteiro, do primeiro { até o último }.'); }
   const num = (v) => (typeof v === 'number' ? Math.round(v * 100) : parseMoney(String(v ?? '')));
   const date = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : null);
@@ -420,8 +420,8 @@ function parseClaudeContract(txt) {
   };
 }
 function openPasteContract() {
-  openModal(`<h2>📋 Colar contrato lido pelo Claude</h2>
-    <p class="muted" style="margin-top:-6px">Mande as fotos do contrato para o Claude na conversa. Ele responde com o resumo e um bloco começando com <b>CASACOR-CONTRATO</b>. Copie esse bloco inteiro e cole aqui.</p>
+  openModal(`<h2>📋 Ler contrato</h2>
+    <p class="muted" style="margin-top:-6px">Cole aqui o texto do contrato lido — o bloco que começa com <b>CASACOR-CONTRATO</b>, inteiro. O app mostra um resumo para conferir antes de cadastrar.</p>
     <label class="field full"><textarea name="txt" rows="8" placeholder="CASACOR-CONTRATO { ... }"></textarea></label>
     <div id="ctPrev"></div>
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Cadastrar contrato</button></div>`,
