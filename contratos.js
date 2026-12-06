@@ -122,7 +122,7 @@ function ctReceivables() {
     <div class="card stat"><div class="label">Próximos 7 dias</div><div class="value">${money(sumR(soon))}</div><div class="sub">${soon.length} parcela(s)</div></div>
     <div class="card stat"><div class="label">Recebido ${ed ? 'na edição ' + esc(ed) : ''}</div><div class="value pos">${money(sumR(rec))}</div><div class="sub">de ${money(totalEd.reduce((s, r) => s + toCents(r.amount), 0))} em contratos</div></div>
   </div>
-  <div class="card mt"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Ler contrato</button><button class="btn" id="ctXls">📊 Planilha</button>
+  <div class="card mt"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn primary" id="ctRead">📷 Ler contrato</button><button class="btn" id="ctPaste">📋 Colar texto</button><button class="btn" id="ctXls">📊 Planilha</button>
     <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
   ${list('🔴 Atrasadas', late, 'attention')}
   ${list('🗓️ Vencem nos próximos 7 dias', soon)}
@@ -135,7 +135,7 @@ const ctEditions = () => [...new Set((state.contracts || []).map((c) => c.editio
 function ctList() {
   const ed = cui.edition;
   const list = (state.contracts || []).filter((c) => !ed || c.edition === ed);
-  return `<div class="card"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn" id="ctPaste">📋 Ler contrato</button><button class="btn" id="ctXls">📊 Planilha</button>
+  return `<div class="card"><div class="row-actions"><button class="btn primary" id="ctNew">+ Novo contrato</button><button class="btn primary" id="ctRead">📷 Ler contrato</button><button class="btn" id="ctPaste">📋 Colar texto</button><button class="btn" id="ctXls">📊 Planilha</button>
     <label class="inline">Edição <select id="ctEd"><option value="">Todas</option>${ctEditions().map((e) => `<option ${ed === e ? 'selected' : ''}>${esc(e)}</option>`).join('')}</select></label></div></div>
   <div class="card mt">${list.length ? `<ul class="tx-list">${list.map((c) => {
     const recs = (state.receivables || []).filter((r) => r.contract_id === c.id && r.status !== 'cancelled');
@@ -389,6 +389,7 @@ function bindContratos(v) {
   $$('[data-cttab]', v).forEach((b) => b.addEventListener('click', () => { cui.tab = b.dataset.cttab; render(); }));
   $$('#ctNew', v).forEach((b) => b.addEventListener('click', () => openContractForm()));
   $('#ctPaste', v)?.addEventListener('click', openPasteContract);
+  $('#ctRead', v)?.addEventListener('click', () => openReadContract());
   if (cui.tab === 'cobranca') bindCobranca(v);
   $('#ctXls', v)?.addEventListener('click', exportContractsXlsx);
   $('#ctEd', v)?.addEventListener('change', (e) => { cui.edition = e.target.value; render(); });
@@ -404,6 +405,9 @@ function parseClaudeContract(txt) {
   const t = String(txt || ''); const a = t.indexOf('{'), b = t.lastIndexOf('}');
   if (a < 0 || b <= a) throw new Error('Não achei os dados do contrato no texto colado. Copie o bloco inteiro do contrato lido.');
   let j; try { j = JSON.parse(t.slice(a, b + 1)); } catch { throw new Error('O texto colado está incompleto. Copie de novo o bloco inteiro, do primeiro { até o último }.'); }
+  return normContract(j);
+}
+function normContract(j) {
   const num = (v) => (typeof v === 'number' ? Math.round(v * 100) : parseMoney(String(v ?? '')));
   const date = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : null);
   const kinds = Object.keys(CT_KINDS);
@@ -417,27 +421,46 @@ function parseClaudeContract(txt) {
     parcelas: (j.parcelas || []).map((p) => ({ cents: num(p.valor), due: date(p.vencimento) })).filter((p) => p.cents > 0 && p.due),
     casacor: (j.entregas_casacor || []).map((d) => ({ title: String(d.o_que || '').trim(), sector: String(d.setor || '').trim(), due: date(d.prazo) })).filter((d) => d.title),
     cliente: (j.obrigacoes_cliente || []).map((d) => ({ title: String(d.o_que || '').trim(), sector: String(d.setor || '').trim(), due: date(d.prazo) })).filter((d) => d.title),
+    resumo: String(j.resumo || ''), atencao: Array.isArray(j.pontos_de_atencao) ? j.pontos_de_atencao : [],
   };
 }
+/** Cadastra o contrato lido (texto colado ou leitura automática), com parcelas, entregas e as páginas anexadas. */
+async function saveReadContract(x, pageFiles = []) {
+  if (!x.client || !x.total) throw new Error('Faltam o cliente ou o valor do contrato.');
+  if (unitsOn() && x.unit !== state.unit && !myUnits().some((u) => u.code === x.unit)) throw new Error(`Você não tem acesso à franquia ${unitName(x.unit)}.`);
+  const id = uuid(); const unit = unitsOn() ? x.unit : undefined; const U = unit ? { unit } : {};
+  const attachments = pageFiles.length ? await uploadFiles(pageFiles, `contratos/${id}`, 'contrato') : [];
+  await api.insert('contracts', { id, ...U, kind: x.kind, edition: x.edition, client: x.client, brand: x.brand, cnpj: x.cnpj, contact: x.contact, phone: x.phone, email: x.email,
+    total: x.total / 100, pay_info: x.pay_info, signed_date: x.signed_date, signed_both: x.signed_both, notes: x.notes, attachments });
+  if (x.parcelas.length) await api.insert('receivables', x.parcelas.map((p, i) => ({ ...U, contract_id: id, n: i + 1, amount: p.cents / 100, due_date: p.due })));
+  const dl = [...x.casacor.map((d) => ({ party: 'casacor', ...d })), ...x.cliente.map((d) => ({ party: 'cliente', ...d }))]
+    .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null }));
+  if (dl.length) await api.insert('deliverables', dl);
+  if (unit && unit !== state.unit) { state.unit = unit; applyUnit(); }
+  toast('📄 Contrato cadastrado ✅ — confira a Conferência'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(id), 0);
+}
+/** Resumo detalhado do contrato lido, para conferir antes de cadastrar. */
+function readPreview(x) {
+  const li = (l, f) => (l.length ? `<ul style="margin:4px 0 8px;padding-left:18px">${l.map(f).join('')}</ul>` : '<p class="muted small">— nada no contrato —</p>');
+  return `${x.resumo ? `<div class="alert info"><span class="alert-icon">📄</span><div class="alert-text">${esc(x.resumo)}</div></div>` : ''}
+    <dl class="detail-list"><dt>Cliente</dt><dd><b>${esc(x.brand || x.client)}</b>${x.brand && x.client ? ` · ${esc(x.client)}` : ''}${x.cnpj ? ` · CNPJ ${esc(x.cnpj)}` : ''}</dd>
+      <dt>Contrato</dt><dd>${esc(CT_KINDS[x.kind])} · ${esc(unitName(x.unit))} · edição ${esc(x.edition || '—')} · assinado ${x.signed_date ? fmtDate(x.signed_date) : '—'} ${x.signed_both ? '✅ pelas duas partes' : '<span class="neg">(falta assinatura do cliente)</span>'}</dd>
+      <dt>Valor</dt><dd><b>${money(x.total)}</b>${x.pay_info ? ` · ${esc(x.pay_info)}` : ''}</dd>
+      ${x.contact || x.phone || x.email ? `<dt>Contato</dt><dd>${esc([x.contact, x.phone, x.email].filter(Boolean).join(' · '))}</dd>` : ''}</dl>
+    <h3 class="sub-h">💰 Datas de pagamento</h3>${li(x.parcelas, (p, i) => `<li>${i + 1}ª: <b>${money(p.cents)}</b> em ${fmtDate(p.due)}</li>`)}
+    <h3 class="sub-h">🎁 Benefícios do cliente — o que a CASACOR entrega</h3>${li(x.casacor, (d) => `<li>${esc(d.title)}${d.sector ? ` <span class="muted">· ${esc(d.sector)}</span>` : ''}${d.due ? ` · até ${fmtDate(d.due)}` : ''}</li>`)}
+    <h3 class="sub-h">📥 O que o cliente tem que entregar</h3>${li(x.cliente, (d) => `<li>${esc(d.title)}${d.due ? ` · até ${fmtDate(d.due)}` : ''}</li>`)}
+    ${x.atencao.length ? `<h3 class="sub-h">⚠️ Pontos de atenção</h3>${li(x.atencao, (t) => `<li>${esc(t)}</li>`)}` : ''}`;
+}
 function openPasteContract() {
-  openModal(`<h2>📋 Ler contrato</h2>
+  openModal(`<h2>📋 Colar texto do contrato</h2>
     <p class="muted" style="margin-top:-6px">Cole aqui o texto do contrato lido — o bloco que começa com <b>CASACOR-CONTRATO</b>, inteiro. O app mostra um resumo para conferir antes de cadastrar.</p>
     <label class="field full"><textarea name="txt" rows="8" placeholder="CASACOR-CONTRATO { ... }"></textarea></label>
     <div id="ctPrev"></div>
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Cadastrar contrato</button></div>`,
   async (action, fd) => {
     let x; try { x = parseClaudeContract(fd.get('txt')); } catch (e) { toast(e.message); return false; }
-    if (!x.client || !x.total) { toast('Faltam o cliente ou o valor no texto colado.'); return false; }
-    if (unitsOn() && x.unit !== state.unit && !myUnits().some((u) => u.code === x.unit)) { toast(`Você não tem acesso à franquia ${unitName(x.unit)}.`); return false; }
-    const id = uuid(); const unit = unitsOn() ? x.unit : undefined; const U = unit ? { unit } : {};
-    await api.insert('contracts', { id, ...U, kind: x.kind, edition: x.edition, client: x.client, brand: x.brand, cnpj: x.cnpj, contact: x.contact, phone: x.phone, email: x.email,
-      total: x.total / 100, pay_info: x.pay_info, signed_date: x.signed_date, signed_both: x.signed_both, notes: x.notes });
-    if (x.parcelas.length) await api.insert('receivables', x.parcelas.map((p, i) => ({ ...U, contract_id: id, n: i + 1, amount: p.cents / 100, due_date: p.due })));
-    const dl = [...x.casacor.map((d) => ({ party: 'casacor', ...d })), ...x.cliente.map((d) => ({ party: 'cliente', ...d }))]
-      .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null }));
-    if (dl.length) await api.insert('deliverables', dl);
-    if (unit && unit !== state.unit) { state.unit = unit; applyUnit(); }
-    toast('📄 Contrato cadastrado ✅ — confira a Conferência'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(id), 0);
+    try { await saveReadContract(x); } catch (e) { toast(e.message); return false; }
   }, () => {
     const ta = $('[name="txt"]', modalForm);
     ta.addEventListener('input', () => {
@@ -527,4 +550,52 @@ function bindCobranca(v) {
   $$('[data-cobnote]', v).forEach((b) => b.addEventListener('click', () => openCobNote((state.receivables || []).find((x) => x.id === b.dataset.cobnote))));
   $$('[data-cobok]', v).forEach((b) => b.addEventListener('click', () => { const r = (state.receivables || []).find((x) => x.id === b.dataset.cobok); openReceive(r, ctById(r.contract_id)); }));
   $$('[data-ctopen2]', v).forEach((b) => b.addEventListener('click', () => openContract(b.dataset.ctopen2)));
+}
+
+/* ---------- 📷 Ler contrato: fotos de cada página (ou PDF) → leitura automática → conferir → cadastrar ---------- */
+/** Foto em formato que a leitura aceita (ex.: HEIC do iPhone → JPEG). */
+async function toJpeg(f) {
+  const img = await createImageBitmap(f); const k = Math.min(1, 1800 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k); c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85)); return new File([blob], f.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+}
+const fileToB64 = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(new Error('Não consegui abrir o arquivo')); r.readAsDataURL(f); });
+function openReadContract(pages = []) {
+  let result = null;
+  openModal(`<h2>📷 Ler contrato</h2>
+    <p class="muted" style="margin-top:-6px">Bata <b>uma foto de cada página</b>, na ordem (1ª, 2ª, 3ª…). Pode ser deitada. Se tiver o <b>PDF</b>, melhor ainda. Depois toque em <b>Ler</b>.</p>
+    <ol class="pend-files" id="rdPages"></ol>
+    <div class="row-actions"><label class="btn file-btn">📷 + Página (foto ou PDF)<input type="file" id="rdIn" accept="image/*,application/pdf" multiple hidden></label>
+      <button type="button" class="btn primary" id="rdGo">🔎 Ler</button></div>
+    <div id="rdOut"></div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Fechar</button><button class="btn primary" value="save" id="rdSave" hidden>Cadastrar contrato</button></div>`,
+  async () => {
+    if (!result) { toast('Toque em 🔎 Ler primeiro'); return false; }
+    try { await saveReadContract(result, pages); } catch (e) { toast(e.message); return false; }
+  }, () => {
+    const list = $('#rdPages', modalForm), out = $('#rdOut', modalForm), go = $('#rdGo', modalForm), save = $('#rdSave', modalForm);
+    const draw = () => {
+      list.innerHTML = pages.map((f, i) => `<li><span>${/pdf/i.test(f.type) ? '📄' : '🖼️'} Página ${i + 1} · <span class="muted">${esc(f.name)}</span></span><span>${i ? `<button type="button" class="link-btn" data-pgup="${i}">▲</button> ` : ''}<button type="button" class="link-btn" data-pgrm="${i}">remover</button></span></li>`).join('') || '<li class="muted">Nenhuma página ainda.</li>';
+      $$('[data-pgrm]', list).forEach((b) => b.addEventListener('click', () => { pages.splice(Number(b.dataset.pgrm), 1); result = null; save.hidden = true; draw(); }));
+      $$('[data-pgup]', list).forEach((b) => b.addEventListener('click', () => { const i = Number(b.dataset.pgup); [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; draw(); }));
+      go.disabled = !pages.length;
+    };
+    $('#rdIn', modalForm).addEventListener('change', (e) => { pages.push(...e.target.files); e.target.value = ''; result = null; save.hidden = true; draw(); });
+    go.addEventListener('click', async () => {
+      go.disabled = true; out.innerHTML = '<div class="rc-loading"><div class="rc-bar" style="width:35%"></div></div><p class="muted small">⏳ Lendo o contrato… pode levar até 1 minuto.</p>';
+      try {
+        const files = [];
+        for (const f0 of pages) { let f = await prepareFile(f0); if (/^image\//.test(f.type) && !/jpeg|png|webp|gif/.test(f.type)) f = await toJpeg(f); files.push({ type: /pdf/i.test(f.type) ? 'application/pdf' : f.type || 'image/jpeg', data: await fileToB64(f) }); }
+        const r = await fetch(`${cfg().url}/functions/v1/contratos-ler`, { method: 'POST', headers: { apikey: cfg().key, Authorization: `Bearer ${await api.token()}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ files }) });
+        if (r.status === 404) throw new Error('A leitura automática ainda não foi ligada no Supabase (função "contratos-ler"). Enquanto isso, use 📋 Colar texto.');
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) throw new Error(j.error || 'Não consegui ler o contrato.');
+        result = normContract(j.contrato);
+        out.innerHTML = readPreview(result) + '<p class="muted small">Confira. Depois de cadastrar, dá para corrigir qualquer coisa no contrato (Editar). As fotos ficam anexadas.</p>';
+        save.hidden = false;
+      } catch (e) { out.innerHTML = `<p class="neg">⚠️ ${esc(e.message)}</p>`; }
+      finally { go.disabled = !pages.length; }
+    });
+    draw();
+  });
 }
