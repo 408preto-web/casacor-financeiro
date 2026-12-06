@@ -133,3 +133,18 @@ do $$ begin
     alter table public.deliverables add constraint deliverables_party_check check (party in ('casacor', 'cliente'));
   end if;
 end $$;
+
+-- Histórico de cobranças de cada parcela (quem cobrou, quando, como, o que o cliente disse, promessa de pagamento)
+alter table public.receivables add column if not exists collections jsonb not null default '[]';
+
+-- Excluir contrato de vez: só a administração (quem tem acesso a contratos lança, altera e cancela)
+drop policy if exists "contratos: acesso" on public.contracts;
+drop policy if exists "contratos: ver" on public.contracts;
+create policy "contratos: ver" on public.contracts for select using (public.is_contracts() and public.has_unit(unit));
+drop policy if exists "contratos: lançar" on public.contracts;
+create policy "contratos: lançar" on public.contracts for insert with check (public.is_contracts() and public.has_unit(unit));
+drop policy if exists "contratos: alterar" on public.contracts;
+create policy "contratos: alterar" on public.contracts for update
+  using (public.is_contracts() and public.has_unit(unit)) with check (public.is_contracts() and public.has_unit(unit));
+drop policy if exists "contratos: excluir" on public.contracts;
+create policy "contratos: excluir" on public.contracts for delete using (public.is_admin() and public.has_unit(unit));

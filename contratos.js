@@ -42,6 +42,15 @@ async function loadContracts() {
 const openRecs = () => (state.receivables || []).filter((r) => r.status === 'open' && ctById(r.contract_id)?.status !== 'cancelled');
 const lateRecs = () => openRecs().filter((r) => r.due_date < todayISO());
 const soonRecs = (days = 7) => openRecs().filter((r) => r.due_date >= todayISO() && r.due_date <= addDaysISO(todayISO(), days));
+const cobLog = (r) => (Array.isArray(r.collections) ? r.collections : []);
+const lastCob = (r) => cobLog(r).slice(-1)[0];
+const COB_HOW = { whatsapp: 'WhatsApp', ligacao: 'ligação', email: 'e-mail', pessoal: 'pessoalmente' };
+const cobTxt = (x) => (x ? `${x.how === 'whatsapp' && !x.note ? '📲 mensagem enviada' : `📝 ${COB_HOW[x.how] || 'cobrança'}`} em ${fmtDate(x.at)} por ${esc(x.by_name || '—')}${x.note ? ` — “${esc(x.note)}”` : ''}${x.promise ? ` · <b>prometeu pagar ${fmtDate(x.promise)}</b>` : ''}` : '');
+async function addCob(r, entry) {
+  const row = { at: todayISO(), by: state.me.user_id, by_name: state.me.name, ...entry };
+  await api.update('receivables', `id=eq.${r.id}`, { collections: [...cobLog(r), row] });
+  r.collections = [...cobLog(r), row];
+}
 const sumR = (list) => list.reduce((s, r) => s + rcCents(r), 0);
 const lateDays = (r) => Math.max(0, Math.round((Date.parse(todayISO()) - Date.parse(r.due_date)) / 864e5));
 
@@ -86,8 +95,9 @@ const contractsBadge = () => (contractsOn() ? (canContracts() ? lateRecs().lengt
 function renderContratos() {
   if (!contractsOn()) return `<div class="card"><div class="empty"><div style="font-size:44px">💼</div><p>Contratos e recebíveis ainda não foram ativados no banco de dados.<br>Rode o script <b>supabase-contratos.sql</b> no SQL Editor do Supabase.</p></div></div>`;
   if (!canContracts()) cui.tab = 'entregas';
-  const tabs = canContracts() ? [['receber', '💰 A receber'], ['contratos', '📄 Contratos'], ['entregas', '✅ Entregas']] : [['entregas', '✅ Minhas entregas']];
-  const body = cui.tab === 'contratos' ? ctList() : cui.tab === 'entregas' ? ctDeliverables() : ctReceivables();
+  const nCob = lateRecs().length + soonRecs(7).length;
+  const tabs = canContracts() ? [['receber', '💰 A receber'], ['cobranca', `📲 Cobrança${nCob ? ` (${nCob})` : ''}`], ['contratos', '📄 Contratos'], ['entregas', '✅ Entregas']] : [['entregas', '✅ Minhas entregas']];
+  const body = cui.tab === 'contratos' ? ctList() : cui.tab === 'entregas' ? ctDeliverables() : cui.tab === 'cobranca' ? ctCobrancaView() : ctReceivables();
   return `<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${cui.tab === k ? 'active' : ''}" data-cttab="${k}">${l}</button>`).join('')}</div>${body}`;
 }
 
@@ -258,7 +268,8 @@ function openContract(id) {
     <h3 class="sub-h">💰 Parcelas</h3>
     <ul class="tx-list">${recs.map((r) => { const late = r.status === 'open' && r.due_date < todayISO();
       return `<li class="tx ct-rec ${late ? 'late' : ''}"><div class="tx-main"><div class="tx-title">${r.n}ª parcela · ${money(rcCents(r))} ${r.status === 'received' ? '<span class="badge paid">recebido</span>' : late ? `<span class="badge late">${lateDays(r)} dia(s) de atraso</span>` : ''}</div>
-        <div class="tx-meta">${r.status === 'received' ? `recebido em ${fmtDate(r.received_at)}` : `vence ${fmtDate(r.due_date)}`}${r.notes ? ' · ' + esc(r.notes) : ''}${(r.attachments || []).length ? ' · 📎 comprovante' : ''}</div></div>
+        <div class="tx-meta">${r.status === 'received' ? `recebido em ${fmtDate(r.received_at)}` : `vence ${fmtDate(r.due_date)}`}${r.notes ? ' · ' + esc(r.notes) : ''}${(r.attachments || []).length ? ' · 📎 comprovante' : ''}</div>
+        ${r.status === 'open' && lastCob(r) ? `<div class="tx-meta">Última cobrança: ${cobTxt(lastCob(r))}</div>` : ''}</div>
         <div class="row-actions">${r.status === 'open' ? `<button type="button" class="btn small primary" data-rcvok="${r.id}">✅ Recebido</button>${c.phone ? `<button type="button" class="btn small wa-btn" data-rcvwa="${r.id}">📲 Cobrar</button>` : ''}` : `<button type="button" class="btn small" data-rcvundo="${r.id}">Desfazer</button>`}<button type="button" class="btn small" data-rcvedit="${r.id}">Editar</button></div></li>`; }).join('') || '<li class="muted">Nenhuma parcela.</li>'}</ul>
     <button type="button" class="btn small" id="rcvAdd">+ parcela</button>` : ''}
     <h3 class="sub-h">🎁 Benefícios do cliente — o que a CASACOR entrega</h3>
@@ -276,18 +287,22 @@ function openContract(id) {
     ${canContracts() ? `<button type="button" class="btn small" id="obAdd">+ obrigação do cliente</button>
     <h3 class="sub-h">📎 Contrato e anexos</h3><div id="ctAtts">${attachmentList(c.attachments || [])}</div>
     <label class="btn small file-btn">📎 Anexar contrato / documento<input type="file" id="ctAttIn" accept="application/pdf,image/*" multiple hidden></label>` : ''}
-    <div class="modal-actions">${canContracts() ? `<button type="button" class="btn danger" id="ctCancel">${c.status === 'cancelled' ? 'Reativar' : 'Cancelar contrato'}</button>` : ''}<span class="spacer"></span>
+    <div class="modal-actions">${canContracts() ? `<button type="button" class="btn danger" id="ctCancel">${c.status === 'cancelled' ? 'Reativar' : 'Cancelar contrato'}</button>` : ''}${isAdmin() ? '<button type="button" class="btn danger" id="ctDelete">🗑️ Excluir</button>' : ''}<span class="spacer"></span>
       <button class="btn" value="cancel" formnovalidate>Fechar</button>${canContracts() ? '<button type="button" class="btn primary" id="ctEdit">Editar dados</button>' : ''}</div>`,
   () => {}, () => {
     const reopen = async (msg) => { if (msg) toast(msg); await loadAll({ quiet: true }); render(); openContract(id); };
     bindAttachments(modalForm);
     $$('[data-deldone]', modalForm).forEach((cb) => cb.addEventListener('change', async () => { await setDelDone(cb.dataset.deldone, cb.checked); reopen(); }));
     $('#ctEdit')?.addEventListener('click', () => openContractForm(c));
+    $('#ctDelete')?.addEventListener('click', async () => {
+      if (!confirm(`Excluir DE VEZ o contrato ${ctName(c)}?\n\nApaga também as parcelas, os recebimentos, as cobranças e as entregas. Não dá para desfazer.\n\n(Para só parar de cobrar, use "Cancelar contrato".)`)) return;
+      try { await api.remove('contracts', `id=eq.${id}`); modal.close(); toast('🗑️ Contrato excluído'); await loadAll({ quiet: true }); render(); } catch (e) { toast(e.message); }
+    });
     $('#ctCancel')?.addEventListener('click', async () => { if (!confirm(c.status === 'cancelled' ? 'Reativar este contrato?' : 'Cancelar este contrato? As parcelas em aberto deixam de ser cobradas.')) return; await api.update('contracts', `id=eq.${id}`, { status: c.status === 'cancelled' ? 'active' : 'cancelled' }); reopen(c.status === 'cancelled' ? 'Contrato reativado' : 'Contrato cancelado'); });
     $('#ctAttIn')?.addEventListener('change', async (e) => { const atts = await uploadFiles(e.target.files, `contratos/${id}`, 'contrato'); await api.update('contracts', `id=eq.${id}`, { attachments: [...(c.attachments || []), ...atts] }); reopen('Anexado ✅'); });
     $$('[data-rcvok]', modalForm).forEach((b) => b.addEventListener('click', () => openReceive(recs.find((r) => r.id === b.dataset.rcvok), c)));
     $$('[data-rcvundo]', modalForm).forEach((b) => b.addEventListener('click', async () => { if (!confirm('Voltar esta parcela para "a receber"?')) return; await api.update('receivables', `id=eq.${b.dataset.rcvundo}`, { status: 'open', received_at: null, received_amount: null }); reopen(); }));
-    $$('[data-rcvwa]', modalForm).forEach((b) => b.addEventListener('click', () => window.open(ctCobranca(recs.find((r) => r.id === b.dataset.rcvwa), c), '_blank', 'noopener')));
+    $$('[data-rcvwa]', modalForm).forEach((b) => b.addEventListener('click', async () => { const r = recs.find((x) => x.id === b.dataset.rcvwa); window.open(ctCobranca(r, c), '_blank', 'noopener'); try { await addCob(r, { how: 'whatsapp', note: '' }); toast('📲 Cobrança registrada'); } catch (e) { toast(e.message); } }));
     $$('[data-rcvedit]', modalForm).forEach((b) => b.addEventListener('click', () => openRecForm(c, recs.find((r) => r.id === b.dataset.rcvedit))));
     $('#rcvAdd')?.addEventListener('click', () => openRecForm(c));
     $$('[data-deledit]', modalForm).forEach((b) => b.addEventListener('click', () => openDelForm(c, allDels.find((d) => d.id === b.dataset.deledit))));
@@ -304,7 +319,7 @@ const ctWa = (phone) => { const d = String(phone || '').replace(/\D/g, ''); retu
 function ctCobranca(r, c) {
   const late = r.due_date < todayISO();
   const msg = `Olá${c.contact ? ', ' + c.contact.split(' ')[0] : ''}! Tudo bem? Aqui é da CASACOR ${unitName()}.\n\n`
-    + `${late ? 'Consta em aberto' : 'Lembrando'} a ${r.n}ª parcela do contrato ${ctName(c)} (${CT_KINDS[c.kind] || 'contrato'}${c.edition ? ' ' + c.edition : ''}), no valor de ${money(toCents(r.amount))}, com vencimento em ${fmtDate(r.due_date)}.\n`
+    + `${late ? `Consta em aberto, há ${lateDays(r)} dia(s),` : r.due_date === todayISO() ? 'Passando para lembrar que vence hoje' : 'Passando para lembrar, com antecedência,'} a ${r.n}ª parcela do contrato ${ctName(c)} (${CT_KINDS[c.kind] || 'contrato'}${c.edition ? ' ' + c.edition : ''}), no valor de ${money(toCents(r.amount))}, com vencimento em ${fmtDate(r.due_date)}.\n`
     + (c.pay_info ? `Pagamento: ${c.pay_info}\n` : '') + `\nSe já pagou, por favor desconsidere e nos envie o comprovante. Obrigado!`;
   return `${ctWa(c.phone)}?text=${encodeURIComponent(msg)}`;
 }
@@ -374,6 +389,7 @@ function bindContratos(v) {
   $$('[data-cttab]', v).forEach((b) => b.addEventListener('click', () => { cui.tab = b.dataset.cttab; render(); }));
   $$('#ctNew', v).forEach((b) => b.addEventListener('click', () => openContractForm()));
   $('#ctPaste', v)?.addEventListener('click', openPasteContract);
+  if (cui.tab === 'cobranca') bindCobranca(v);
   $('#ctXls', v)?.addEventListener('click', exportContractsXlsx);
   $('#ctEd', v)?.addEventListener('change', (e) => { cui.edition = e.target.value; render(); });
   $('#ctMine', v)?.addEventListener('change', (e) => { cui.mine = e.target.checked; render(); });
@@ -449,6 +465,9 @@ async function exportContractsXlsx() {
       Cliente: cn(r.contract_id), Parcela: r.n, Valor: toCents(r.amount) / 100, Vencimento: fmtDate(r.due_date),
       Situação: r.status === 'received' ? 'recebido' : r.due_date < todayISO() ? `ATRASADA (${lateDays(r)} dias)` : 'a receber',
       'Recebido em': r.received_at ? fmtDate(r.received_at) : '', 'Valor recebido': r.received_amount != null ? toCents(r.received_amount) / 100 : '' }))],
+    ['Cobranças', (state.receivables || []).flatMap((r) => cobLog(r).map((x) => ({ Cliente: cn(r.contract_id), Parcela: r.n, Valor: toCents(r.amount) / 100, Vencimento: fmtDate(r.due_date),
+      'Cobrado em': fmtDate(x.at), Como: COB_HOW[x.how] || '', 'Quem cobrou': x.by_name || '', 'O que o cliente disse': x.note || '', 'Prometeu pagar': x.promise ? fmtDate(x.promise) : '',
+      'Situação hoje': r.status === 'received' ? `recebido ${fmtDate(r.received_at)}` : r.due_date < todayISO() ? 'atrasada' : 'a receber' })))],
     ['Benefícios (CASACOR entrega)', (state.deliverables || []).filter((d) => !isClientOb(d)).map((d) => ({ Cliente: cn(d.contract_id), 'O que a CASACOR entrega': d.title, Setor: d.sector, Responsável: d.owner_id ? memberName(d.owner_id) : '', Prazo: d.due_date ? fmtDate(d.due_date) : '', Situação: d.status === 'done' ? `feito ${fmtDate(d.done_at)}` : 'a fazer' }))],
     ['O cliente entrega', (state.deliverables || []).filter(isClientOb).map((d) => ({ Cliente: cn(d.contract_id), 'O que o cliente entrega': d.title, Prazo: d.due_date ? fmtDate(d.due_date) : '', Acompanha: d.owner_id ? memberName(d.owner_id) : '', Situação: d.status === 'done' ? `recebido ${fmtDate(d.done_at)}` : d.due_date && d.due_date < todayISO() ? 'ATRASADO' : 'pendente' }))],
   ];
@@ -462,4 +481,50 @@ async function exportContractsXlsx() {
   try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: file.name }); return; } } catch (e) { if (e?.name === 'AbortError') return; }
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast('📊 Planilha de contratos baixada');
+}
+
+/* ---------- Aba Cobrança: atrasadas e as que vencem em 7 dias, com histórico de quem cobrou ---------- */
+function ctCobrancaView() {
+  const late = lateRecs().sort((a, b) => a.due_date.localeCompare(b.due_date)), soon = soonRecs(7).sort((a, b) => a.due_date.localeCompare(b.due_date));
+  const card = (r) => { const c = ctById(r.contract_id); const isLate = r.due_date < todayISO(); const lc = lastCob(r); const cobToday = lc && lc.at === todayISO();
+    return `<li class="tx ct-rec ${isLate ? 'late' : ''}"><div class="tx-main"><div class="tx-title">${esc(ctName(c))} · <b>${money(rcCents(r))}</b> ${isLate ? `<span class="badge late">${lateDays(r)} dia(s) de atraso</span>` : r.due_date === todayISO() ? '<span class="badge">vence hoje</span>' : ''}</div>
+      <div class="tx-meta">${r.n}ª parcela · vence ${fmtDate(r.due_date)}${c?.contact ? ` · ${esc(c.contact)}` : ''}${c?.phone ? ` · 📱 ${esc(c.phone)}` : ' · <span class="neg">sem telefone</span>'}</div>
+      ${lc ? `<div class="tx-meta">Última: ${cobTxt(lc)}${cobLog(r).length > 1 ? ` · ${cobLog(r).length} cobranças` : ''}</div>` : '<div class="tx-meta muted">Ainda não cobrado.</div>'}
+      ${cobToday ? '<div class="tx-meta pos">✔ Já cobrado hoje</div>' : ''}</div>
+      <div class="row-actions">${c?.phone ? `<button type="button" class="btn small wa-btn" data-cobwa="${r.id}">📲 ${isLate ? 'Cobrar' : 'Lembrar'} no WhatsApp</button>` : ''}
+        <button type="button" class="btn small" data-cobnote="${r.id}">📝 Anotar cobrança</button><button type="button" class="btn small primary" data-cobok="${r.id}">✅ Recebido</button>
+        <button type="button" class="btn small" data-ctopen2="${r.contract_id}">Contrato</button></div></li>`; };
+  const sec = (title, l, help) => `<div class="card mt"><div class="card-head"><h2>${title}</h2><b>${money(sumR(l))}</b></div>${help ? `<p class="muted small" style="margin-top:-6px">${help}</p>` : ''}
+    ${l.length ? `<ul class="tx-list">${l.map(card).join('')}</ul>` : '<div class="empty small">Nada aqui. 👍</div>'}</div>`;
+  return `<div class="card"><p class="muted" style="margin:0">Aqui ficam as parcelas para <b>cobrar</b> (atrasadas) e para <b>lembrar</b> (vencem nos próximos 7 dias). O botão do WhatsApp abre a conversa com a mensagem pronta e já registra a cobrança. Use <b>📝 Anotar cobrança</b> para ligação, e-mail ou o que o cliente respondeu.</p></div>
+    ${sec('🔴 Atrasadas — cobrar', late)}
+    ${sec('🟡 Vencem nos próximos 7 dias — lembrar', soon, 'Um lembrete amigável antes de vencer evita atraso.')}`;
+}
+
+function openCobNote(r) {
+  const c = ctById(r.contract_id);
+  openModal(`<h2>📝 Anotar cobrança — ${esc(ctName(c))}</h2><p class="muted" style="margin-top:-6px">${r.n}ª parcela · ${money(rcCents(r))} · vence ${fmtDate(r.due_date)}</p>
+    ${cobLog(r).length ? `<h3 class="sub-h">Histórico</h3><ul class="tx-list">${cobLog(r).slice().reverse().map((x) => `<li class="tx"><div class="tx-main"><div class="tx-meta">${cobTxt(x)}</div></div></li>`).join('')}</ul>` : ''}
+    <div class="form-grid">
+      <label class="field"><span>Como cobrou</span><select name="how">${Object.entries(COB_HOW).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+      <label class="field"><span>Data</span><input type="date" name="at" value="${todayISO()}" required></label>
+      <label class="field full"><span>O que o cliente disse</span><input name="note" placeholder="Ex.: vai pagar na sexta / pediu o Pix de novo / não atendeu"></label>
+      <label class="field"><span>Prometeu pagar em (opcional)</span><input type="date" name="promise"></label>
+    </div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Salvar</button></div>`,
+  async (action, fd) => {
+    await addCob(r, { at: fd.get('at') || todayISO(), how: fd.get('how'), note: String(fd.get('note') || '').trim(), promise: fd.get('promise') || null });
+    toast('Cobrança anotada ✅'); await loadAll({ quiet: true }); render();
+  });
+}
+
+function bindCobranca(v) {
+  $$('[data-cobwa]', v).forEach((b) => b.addEventListener('click', async () => {
+    const r = (state.receivables || []).find((x) => x.id === b.dataset.cobwa); const c = ctById(r.contract_id);
+    window.open(ctCobranca(r, c), '_blank', 'noopener'); // abre primeiro (o iPhone bloqueia se esperar)
+    try { await addCob(r, { how: 'whatsapp', note: '' }); toast('📲 Cobrança registrada'); render(); } catch (e) { toast(e.message); }
+  }));
+  $$('[data-cobnote]', v).forEach((b) => b.addEventListener('click', () => openCobNote((state.receivables || []).find((x) => x.id === b.dataset.cobnote))));
+  $$('[data-cobok]', v).forEach((b) => b.addEventListener('click', () => { const r = (state.receivables || []).find((x) => x.id === b.dataset.cobok); openReceive(r, ctById(r.contract_id)); }));
+  $$('[data-ctopen2]', v).forEach((b) => b.addEventListener('click', () => openContract(b.dataset.ctopen2)));
 }
