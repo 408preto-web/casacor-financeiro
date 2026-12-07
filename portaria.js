@@ -26,7 +26,10 @@ const fmtCpfG = (c) => { const d = onlyDigits(c); return d.length === 11 ? d.rep
 const openEntries = () => (state.gateEntries || []).filter((x) => !x.exited_at);
 const openEntryOf = (personId) => openEntries().find((x) => x.person_id === personId);
 const normG = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
-const envsSorted = () => [...(state.gateEnvs || [])].filter((e) => e.active).sort((a, b) => (a.number || '~').localeCompare(b.number || '~', 'pt', { numeric: true }) || a.name.localeCompare(b.name));
+const envCmp = (a, b) => String(b.edition || '').localeCompare(String(a.edition || '')) || (a.number || '~').localeCompare(b.number || '~', 'pt', { numeric: true }) || a.name.localeCompare(b.name);
+const envsSorted = () => [...(state.gateEnvs || [])].filter((e) => e.active).sort(envCmp);
+/** Edição do ambiente (2026, 2027…): só depois de rodar o supabase-ambientes-pi-2027.sql. */
+const envEditionOn = () => (state.gateEnvs || []).some((e) => 'edition' in e);
 
 /** Confere os dígitos verificadores do CPF. */
 function cpfValid(cpf) {
@@ -386,20 +389,23 @@ const envContactOn = () => (state.gateEnvs || []).some((e) => 'phone' in e);
 const waLink = (phone) => { const d = String(phone || '').replace(/\D/g, ''); return d ? `https://wa.me/${d.length <= 11 ? '55' + d : d}` : ''; };
 function gateEnvsView() {
   const inside = {}; openEntries().forEach((x) => { inside[x.env_id] = (inside[x.env_id] || 0) + 1; });
-  const all = [...(state.gateEnvs || [])].sort((a, b) => (a.number || '~').localeCompare(b.number || '~', 'pt', { numeric: true }) || a.name.localeCompare(b.name));
+  const all = [...(state.gateEnvs || [])].sort(envCmp);
+  const groups = []; for (const e of all) { const k = String(e.edition || ''); let g = groups.find((x) => x.k === k); if (!g) groups.push(g = { k, list: [] }); g.list.push(e); }
+  const row = (e) => `<li class="member-row"><div class="avatar">${esc(e.number || '•')}</div>
+      <div class="tx-main"><div class="tx-title">${esc(e.name)} ${e.active ? '' : '<span class="badge">inativo</span>'}</div><div class="tx-meta">${esc(e.architect || 'Sem arquiteto')}${e.phone ? ` · <a href="${waLink(e.phone)}" target="_blank" rel="noopener">📱 ${esc(e.phone)}</a>` : ''}${e.email ? ` · ${esc(e.email)}` : ''}${inside[e.id] ? ` · <b>${inside[e.id]} na obra agora</b>` : ''}</div></div>
+      <button class="btn small" data-genvedit="${e.id}">Editar</button></li>`;
   return `<div class="card"><div class="card-head"><h2>Ambientes da obra</h2><button class="btn small primary" id="gNewEnv">+ Novo ambiente</button></div>
     <p class="muted small" style="margin-top:-6px">Cadastre cada ambiente com o número, o nome e o arquiteto responsável. O porteiro escolhe por eles.</p>
-    <ul class="tx-list">${all.map((e) => `<li class="member-row"><div class="avatar">${esc(e.number || '•')}</div>
-      <div class="tx-main"><div class="tx-title">${esc(e.name)} ${e.active ? '' : '<span class="badge">inativo</span>'}</div><div class="tx-meta">${esc(e.architect || 'Sem arquiteto')}${e.phone ? ` · <a href="${waLink(e.phone)}" target="_blank" rel="noopener">📱 ${esc(e.phone)}</a>` : ''}${e.email ? ` · ${esc(e.email)}` : ''}${inside[e.id] ? ` · <b>${inside[e.id]} na obra agora</b>` : ''}</div></div>
-      <button class="btn small" data-genvedit="${e.id}">Editar</button></li>`).join('')}</ul></div>`;
+    ${groups.map((g) => `${groups.length > 1 ? `<h3 class="sub-h">${g.k ? `Edição ${esc(g.k)} · ${g.list.length} ambiente(s)` : 'Sem edição'}</h3>` : ''}<ul class="tx-list">${g.list.map(row).join('')}</ul>`).join('')}</div>`;
 }
 
 function openEnvForm(env) {
-  const e = env || { number: '', name: '', architect: '', active: true };
+  const e = env || { number: '', name: '', architect: '', active: true, edition: String(state.settings?.edition || '') };
   openModal(`<h2>${env ? 'Editar ambiente' : 'Novo ambiente'}</h2>
     <div class="form-grid">
       <label class="field"><span>Número</span><input name="number" value="${esc(e.number)}" placeholder="Ex.: 12"></label>
       <label class="field"><span>Nome do ambiente *</span><input name="name" value="${esc(e.name)}" required placeholder="Ex.: Cozinha gourmet"></label>
+      ${envEditionOn() ? `<label class="field"><span>Edição</span><select name="edition"><option value="">—</option>${editionChoices(e.edition).map((y) => `<option ${String(e.edition || '') === y ? 'selected' : ''}>${y}</option>`).join('')}</select></label>` : ''}
       <label class="field full"><span>Arquiteto(a) / escritório responsável</span><input name="architect" value="${esc(e.architect)}" placeholder="Ex.: Sofia Andrade"></label>
       ${envContactOn() ? `<label class="field"><span>Telefone / WhatsApp</span><input name="phone" inputmode="tel" value="${esc(e.phone || '')}" placeholder="(86) 99999-9999"></label>
       <label class="field"><span>E-mail</span><input name="email" type="email" value="${esc(e.email || '')}"></label>` : ''}
@@ -408,6 +414,7 @@ function openEnvForm(env) {
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Salvar</button></div>`,
   async (action, fd) => {
     const data = { number: fd.get('number').trim(), name: fd.get('name').trim(), architect: fd.get('architect').trim(), active: fd.get('active') === 'on' };
+    if (envEditionOn()) data.edition = String(fd.get('edition') || '');
     if (envContactOn()) { data.phone = String(fd.get('phone') || '').trim(); data.email = String(fd.get('email') || '').trim(); }
     if (env) await api.update('gate_envs', `id=eq.${env.id}`, data); else await api.insert('gate_envs', data);
     toast('Ambiente salvo'); await reloadGate();
