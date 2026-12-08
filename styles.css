@@ -845,3 +845,4 @@ button.chip { cursor: pointer; }
 .tx.ct-rec { grid-template-columns: 1fr; gap: 6px; }
 .ct-rec .row-actions { justify-content: flex-start; }
 .ct-rec .row-actions .btn { width: auto; flex: 0 0 auto; }
+.o-eds { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }

@@ -22,17 +22,25 @@ const QR_CHOICES = [
   ['doing', 80, '🔜', 'Quase pronto'], ['done', 100, '✅', 'Concluído'], ['blocked', null, '⛔', 'Parado / problema'],
 ];
 const QR_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
-const oui = { tab: 'cron', open: {}, envF: '' };
+const oui = { tab: 'cron', open: {}, envF: '', ed: null };
 
 const canObra = () => ['member', 'payer', 'admin'].includes(state.me?.role) && !ownOnly();
 const bySortStage = (a, b) => (a.sort - b.sort) || String(a.start_date || '9').localeCompare(String(b.start_date || '9')) || a.name.localeCompare(b.name);
 const stagesOf = (envId) => (state.obraStages || []).filter((s) => String(s.env_id) === String(envId)).sort(bySortStage);
-const milestones = () => (state.obraStages || []).filter((s) => s.env_id == null).sort((a, b) => String(a.start_date || '').localeCompare(String(b.start_date || '')));
+/* Edição da obra (2026, 2027…): vem do campo "Edição" dos ambientes da Portaria. */
+const obraEditions = () => [...new Set(envsSorted().map((e) => String(e.edition || '')))].sort().reverse();
+function curEd() {
+  const eds = obraEditions();
+  if (oui.ed == null || !eds.includes(oui.ed)) oui.ed = eds.find((x) => x) ?? eds[0] ?? '';
+  return oui.ed;
+}
+const msEdOk = (m) => !('edition' in m) || String(m.edition || '') === curEd();
+const milestones = () => (state.obraStages || []).filter((s) => s.env_id == null && msEdOk(s)).sort((a, b) => String(a.start_date || '').localeCompare(String(b.start_date || '')));
 const stagePct = (s) => (s.status === 'done' ? 100 : Number(s.progress) || 0);
 const stageLate = (s) => s.status !== 'done' && s.end_date && s.end_date < todayISO();
 const stageShouldStart = (s) => s.status === 'todo' && s.start_date && s.start_date <= todayISO() && !stageLate(s);
 function envProgress(envId) { const st = stagesOf(envId); return st.length ? Math.round(st.reduce((a, s) => a + stagePct(s), 0) / st.length) : null; }
-const obraEnvs = () => envsSorted();
+const obraEnvs = () => envsSorted().filter((e) => String(e.edition || '') === curEd());
 const shortD = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}` : '');
 const qrUrl = (env) => `${location.origin}${location.pathname}#obra=${env.qr_token}`;
 const statusChip = (s) => `<span class="st-chip ${stageLate(s) ? 'late' : s.status}">${STAGE_STATUS[s.status].icon} ${stageLate(s) ? 'Atrasada' : STAGE_STATUS[s.status].label}${s.status === 'doing' && s.progress ? ` ${s.progress}%` : ''}</span>`;
@@ -50,7 +58,47 @@ async function loadObra() {
   } catch (e) {
     if (/não foi configurado/.test(e.message)) state.obraMissing = true; else throw e;
   }
+  // Quem entrou em cada ambiente (Portaria), para cruzar com o cronograma
+  try {
+    state.obraGate = await api.select('gate_entries', `select=env_id,person_id,entered_at&entered_at=gte.${startOfDayISO(addDaysISO(todayISO(), -13))}&order=entered_at.desc&limit=10000`);
+  } catch { state.obraGate = null; }
 }
+
+/* ---------- Custo por ambiente (contas com o campo "Ambiente da obra") ---------- */
+const costOn = () => isPayer() && (state.bills || []).some((b) => 'env_id' in b);
+function envCost(envId) {
+  const l = (state.bills || []).filter((b) => String(b.env_id) === String(envId) && b.status !== 'cancelled' && !['requested', 'rejected'].includes(b.approval));
+  const paid = l.filter((b) => b.status === 'paid').reduce((a, b) => a + (b.paidCents ?? b.cents), 0);
+  const open = l.filter((b) => b.status !== 'paid').reduce((a, b) => a + b.cents, 0);
+  return { n: l.length, paid, open, total: paid + open };
+}
+
+/* ---------- Portaria × cronograma ---------- */
+const PARADO_DIAS = 3; // ambiente com etapa em curso/atrasada e ninguém entrou há N dias
+const dayOf = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+/** Pessoas por ambiente: hoje, nos últimos 7 dias e a última entrada. null = portaria sem uso (não dá para concluir nada). */
+function envPeople(envId) {
+  const g = state.obraGate; if (!g || !g.length) return null;
+  const mine = g.filter((x) => String(x.env_id) === String(envId));
+  const today = todayISO(), d7 = addDaysISO(today, -6);
+  const uniq = (l) => new Set(l.map((x) => x.person_id)).size;
+  return { today: uniq(mine.filter((x) => dayOf(x.entered_at) === today)), week: uniq(mine.filter((x) => dayOf(x.entered_at) >= d7)), last: mine[0] ? dayOf(mine[0].entered_at) : null };
+}
+/** Ambiente que devia ter gente trabalhando (etapa em andamento, atrasada ou que já devia ter começado) e ninguém entrou há PARADO_DIAS dias. */
+function envIdle(envId) {
+  const p = envPeople(envId); if (!p) return null;
+  const st = stagesOf(envId);
+  const active = st.some((s) => s.status === 'doing' || stageLate(s) || stageShouldStart(s));
+  if (!active) return null;
+  const days = p.last ? dateDiffDays(p.last, todayISO()) : null;
+  if (days != null && days < PARADO_DIAS) return null;
+  return { days, p };
+}
+const peopleLine = (envId) => {
+  const p = envPeople(envId); if (!p) return '';
+  const idle = envIdle(envId);
+  return `<div class="small ${idle ? 'neg' : 'muted'}">👷 ${p.today ? `<b>${p.today} pessoa(s) hoje</b>` : 'ninguém hoje'}${p.week ? ` · ${p.week} na semana` : ''}${idle ? ` · ⚠️ ${idle.days == null ? 'ninguém entrou nas últimas 2 semanas' : `ninguém entra há ${idle.days} dias`}` : p.last && !p.today ? ` · última entrada ${shortD(p.last)}` : ''}</div>`;
+};
 async function reloadObra() { await loadObra(); saveCache(); render(); }
 
 /* ---------- Tela ---------- */
@@ -61,7 +109,9 @@ function renderObra() {
   }
   const tabs = [['cron', '📅 Cronograma'], ['amb', '🏠 Ambientes'], ['qr', '🔳 QR Codes'], ['upd', '📰 Atualizações']];
   const body = { cron: obraCronograma, amb: obraAmbientes, qr: obraQrTab, upd: obraUpdatesTab }[oui.tab]();
-  return `<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${oui.tab === k ? 'active' : ''}" data-otab="${k}">${l}</button>`).join('')}</div>${body}`;
+  const eds = obraEditions();
+  const edBar = eds.length > 1 ? `<div class="o-eds"><span class="muted small">Edição:</span>${eds.map((x) => `<button type="button" class="btn small ${x === curEd() ? 'primary' : ''}" data-oed="${esc(x)}">${x ? esc(x) : 'sem edição'}</button>`).join('')}</div>` : '';
+  return `${edBar}<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${oui.tab === k ? 'active' : ''}" data-otab="${k}">${l}</button>`).join('')}</div>${body}`;
 }
 
 function obraCronograma() {
@@ -74,6 +124,9 @@ function obraCronograma() {
   const blocked = all.filter((s) => s.status === 'blocked'); const shouldStart = all.filter(stageShouldStart);
   const today = todayISO();
   const nowList = all.filter((s) => s.start_date && s.end_date && s.start_date <= today && s.end_date >= today && s.status !== 'done');
+  const idle = envs.map((e) => ({ e, i: envIdle(e.id) })).filter((x) => x.i);
+  const gateOn = !!(state.obraGate && state.obraGate.length);
+  const peopleToday = gateOn ? envs.reduce((a, e) => a + (envPeople(e.id)?.today || 0), 0) : null;
   const envOf = (s) => gEnv(s.env_id);
   const li = (s, extra) => `<li data-oenv="${s.env_id}"><span class="o-li-name"><b>${esc(s.name)}</b> · ${esc(envLabel(envOf(s)))}</span><span>${extra}</span></li>`;
   return `
@@ -83,13 +136,21 @@ function obraCronograma() {
     <div class="card stat"><div class="label">Em andamento</div><div class="value">${doing.length}</div><div class="sub">${shouldStart.length ? `${shouldStart.length} deveria(m) ter começado` : 'tudo no tempo'}</div></div>
     <div class="card stat"><div class="label">Concluídas</div><div class="value pos">${done.length}<small class="muted"> / ${all.length}</small></div><div class="sub">${withSt.length} de ${envs.length} ambientes com cronograma</div></div>
   </div>
+  ${costOn() ? (() => { const c = envs.map((e) => ({ e, c: envCost(e.id) })).filter((x) => x.c.n).sort((a, b) => b.c.total - a.c.total); const tot = c.reduce((a, x) => a + x.c.total, 0);
+    return c.length ? `<div class="card mt"><h2>💰 Custo por ambiente</h2><p class="muted small" style="margin-top:-6px">Contas lançadas com o campo "Ambiente da obra". Total: <b>${money(tot)}</b></p><ul class="bars">${c.slice(0, 12).map((x) => `<li data-oenv="${x.e.id}"><div class="bar-top"><span>${esc(envLabel(x.e))}</span><b>${money(x.c.total)}</b></div><div class="bar"><div style="width:${(x.c.total / c[0].c.total) * 100}%;background:var(--primary)"></div></div></li>`).join('')}</ul></div>` : ''; })() : ''}
+  ${gateOn ? `<div class="grid cols-2 mt">
+    <div class="card stat"><div class="label">👷 Na obra hoje (Portaria)</div><div class="value">${peopleToday}</div><div class="sub">${envs.filter((e) => envPeople(e.id)?.today).length} ambiente(s) com gente trabalhando</div></div>
+    <div class="card stat ${idle.length ? 'stat-danger' : ''}"><div class="label">Ambientes parados</div><div class="value ${idle.length ? 'neg' : ''}">${idle.length}</div><div class="sub">com etapa para fazer e ninguém entra há ${PARADO_DIAS}+ dias</div></div>
+  </div>` : ''}
+  ${idle.length ? `<div class="card mt attention"><h2>🚧 Ambientes parados</h2><p class="muted small" style="margin-top:-6px">Têm etapa em andamento, atrasada ou que já devia ter começado, mas a Portaria não registra ninguém entrando.</p><ul class="o-list">
+    ${idle.map(({ e, i }) => `<li data-oenv="${e.id}"><span class="o-li-name"><b>${esc(envLabel(e))}</b></span><span class="neg">${i.days == null ? 'ninguém entrou em 2 semanas' : `ninguém entra há ${i.days} dias`}</span></li>`).join('')}</ul></div>` : ''}
   ${late.length || blocked.length || shouldStart.length ? `<div class="card mt attention"><h2>⚠️ Precisa de atenção</h2><ul class="o-list">
     ${late.map((s) => li(s, `<span class="neg">devia terminar ${shortD(s.end_date)}</span> ${statusChip(s)}`)).join('')}
     ${blocked.filter((s) => !stageLate(s)).map((s) => li(s, statusChip(s))).join('')}
     ${shouldStart.map((s) => li(s, `<span class="muted">devia começar ${shortD(s.start_date)}</span>`)).join('')}</ul></div>` : ''}
   ${nowList.length ? `<div class="card mt"><h2>🔨 Deve estar acontecendo hoje</h2><ul class="o-list">${nowList.map((s) => li(s, `<span class="muted">até ${shortD(s.end_date)}</span> ${statusChip(s)}`)).join('')}</ul></div>` : ''}
   <div class="card mt">
-    <div class="card-head"><h2>📅 Cronograma</h2><div class="row-actions"><button class="btn small" id="oExpand">${Object.values(oui.open).some(Boolean) ? 'Recolher etapas' : 'Mostrar etapas'}</button><button class="btn small" id="oNewMs">+ Marco</button></div></div>
+    <div class="card-head"><h2>📅 Cronograma</h2><div class="row-actions"><button class="btn small" id="oExpand">${Object.values(oui.open).some(Boolean) ? 'Recolher etapas' : 'Mostrar etapas'}</button><button class="btn small" id="oNewMs">+ Marco</button><button class="btn small" id="oRep">📄 Relatório da semana</button>${canAnalyze() ? '<button class="btn small primary" id="oAI">🤖 Analisar obra</button>' : ''}</div></div>
     ${gantt(envs)}
     <div class="o-legend"><span class="st-chip todo">⏳ Não começou</span><span class="st-chip doing">🔨 Em andamento</span><span class="st-chip done">✅ Concluído</span><span class="st-chip late">Atrasada</span><span class="st-chip blocked">⛔ Parado</span><span class="muted small">Linha vermelha = hoje · toque no ambiente para ver as etapas</span></div>
   </div>
@@ -97,7 +158,8 @@ function obraCronograma() {
 }
 
 function gantt(envs) {
-  const dated = (state.obraStages || []).filter((s) => s.start_date || s.end_date);
+  const ids = new Set(envs.map((e) => String(e.id)));
+  const dated = (state.obraStages || []).filter((s) => (s.start_date || s.end_date) && (s.env_id == null ? msEdOk(s) : ids.has(String(s.env_id))));
   if (!dated.length) return '<div class="empty small">Ainda não há datas. Na aba <b>Ambientes</b>, toque em <b>Montar etapas</b> para criar o cronograma de cada ambiente.</div>';
   const today = todayISO();
   let from = dated.reduce((m, s) => [s.start_date, s.end_date].filter(Boolean).reduce((x, d) => (d < x ? d : x), m), today);
@@ -149,6 +211,8 @@ function obraAmbientes() {
         : st.every((s) => s.status === 'done') ? '<div class="pos"><b>✅ Ambiente concluído</b></div>'
         : `<div class="muted">Próxima: <b>${esc((st.find((s) => s.status === 'todo') || {}).name || '')}</b>${(st.find((s) => s.status === 'todo') || {}).start_date ? ' · ' + shortD(st.find((s) => s.status === 'todo').start_date) : ''}</div>`}
         ${late.length ? `<div class="neg small">⚠️ ${late.length} etapa(s) atrasada(s)</div>` : ''}
+        ${peopleLine(e.id)}
+        ${costOn() && envCost(e.id).n ? `<div class="small">💰 <b>${money(envCost(e.id).total)}</b> <span class="muted">(${envCost(e.id).n} conta(s)${envCost(e.id).open ? `, ${money(envCost(e.id).open)} a pagar` : ''})</span></div>` : ''}
         ${last ? `<div class="muted small">Última atualização: ${esc(last.author || '—')} · ${new Date(last.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</div>` : ''}</div>
       <div class="row-actions"><button class="btn small primary" data-oedit="${e.id}">${st.length ? 'Etapas e datas' : 'Montar etapas'}</button><button class="btn small" data-oqr="${e.id}">🔳 QR</button></div>
     </div>`;
@@ -168,7 +232,8 @@ function obraQrTab() {
 }
 
 function obraUpdatesTab() {
-  const list = (state.obraUpdates || []).filter((u) => !oui.envF || String(u.env_id) === oui.envF);
+  const ids = new Set(obraEnvs().map((e) => String(e.id)));
+  const list = (state.obraUpdates || []).filter((u) => ids.has(String(u.env_id)) && (!oui.envF || String(u.env_id) === oui.envF));
   return `<div class="card filters"><select id="oEnvF"><option value="">Todos os ambientes</option>${obraEnvs().map((e) => `<option value="${e.id}" ${oui.envF === String(e.id) ? 'selected' : ''}>${esc(envLabel(e))}</option>`).join('')}</select></div>
   <div class="card">${list.length ? `<ul class="o-feed">${list.map(updateItem).join('')}</ul>` : '<div class="empty small">Nenhuma atualização ainda. Elas aparecem aqui quando alguém usa o QR Code do ambiente.</div>'}</div>`;
 }
@@ -293,7 +358,7 @@ function openMilestone(m) {
   async (action, fd) => {
     if (action === 'delete') { await api.remove('obra_stages', `id=eq.${m.id}`); toast('Marco excluído'); return reloadObra(); }
     const data = { name: fd.get('name').trim(), start_date: fd.get('date'), end_date: fd.get('date'), status: fd.get('done') === 'on' ? 'done' : 'todo', progress: fd.get('done') === 'on' ? 100 : 0, updated_by: state.me.name };
-    if (m) await api.update('obra_stages', `id=eq.${m.id}`, data); else await api.insert('obra_stages', { ...data, env_id: null });
+    if (m) await api.update('obra_stages', `id=eq.${m.id}`, data); else await api.insert('obra_stages', { ...data, env_id: null, edition: curEd() }).catch(() => api.insert('obra_stages', { ...data, env_id: null })); // sem a coluna edição (SQL antigo): grava sem
     toast('Marco salvo ✅'); await reloadObra();
   });
 }
@@ -345,10 +410,13 @@ function bindObra(v) {
   $$('[data-oqr]', v).forEach((el) => el.addEventListener('click', (ev) => { ev.stopPropagation(); const e = gEnv(el.dataset.oqr); if (e) showEnvQr(e); }));
   $('#oTplAll', v)?.addEventListener('click', () => openStageTemplate(obraEnvs().filter((e) => !stagesOf(e.id).length)));
   $('#oNewMs', v)?.addEventListener('click', () => openMilestone());
+  $('#oAI', v)?.addEventListener('click', () => openObraAnalysis());
+  $('#oRep', v)?.addEventListener('click', () => openWeekReport());
   $$('[data-ms]', v).forEach((el) => el.addEventListener('click', () => openMilestone((state.obraStages || []).find((s) => s.id === el.dataset.ms))));
   $('#oPrintQr', v)?.addEventListener('click', () => printQrSheet(obraEnvs()));
   $$('[data-oprint1]', v).forEach((b) => b.addEventListener('click', () => printQrSheet([gEnv(b.dataset.oprint1)])));
   $$('[data-ocopy]', v).forEach((b) => b.addEventListener('click', () => copyText(qrUrl(gEnv(b.dataset.ocopy)))));
+  $$('[data-oed]', v).forEach((b) => b.addEventListener('click', () => { oui.ed = b.dataset.oed; oui.envF = ''; oui.open = {}; render(); }));
   $('#oEnvF', v)?.addEventListener('change', (e) => { oui.envF = e.target.value; render(); });
   $$('[data-odelupd]', v).forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('Apagar esta atualização? (a situação da etapa não muda)')) return;
@@ -430,5 +498,193 @@ function openPublicStage(token, s, author) {
       $('#opErr').textContent = '';
       $$('[data-opc]', modalForm).forEach((x) => x.classList.toggle('sel', x === b));
     }));
+  });
+}
+
+/* =========================================================
+   🤖 Análise da obra pela IA (mesma função "contratos-ler" no Supabase, modo obra)
+   O app resume a obra da edição (cronograma, atualizações, portaria) e a IA devolve a opinião.
+   ========================================================= */
+const canAnalyze = () => ['admin', 'payer', 'member'].includes(state.me?.role) && !ownOnly();
+const AI_LAST_KEY = () => `casacor:obra:ia:${state.unit || ''}:${curEd()}`;
+function obraSummary() {
+  const envs = obraEnvs(); const today = todayISO(); const d14 = addDaysISO(today, -13);
+  const st = (s) => ({ etapa: s.name, inicio: s.start_date || null, fim: s.end_date || null, situacao: stageLate(s) ? 'atrasada' : STAGE_STATUS[s.status]?.label, pct: stagePct(s) });
+  return {
+    franquia: unitName(), edicao: curEd() || '(sem edição)', hoje: today,
+    portaria_em_uso: !!(state.obraGate && state.obraGate.length),
+    marcos: milestones().map((m) => ({ marco: m.name, data: m.start_date, feito: m.status === 'done' })),
+    ambientes: envs.map((e) => {
+      const p = envPeople(e.id); const idle = envIdle(e.id);
+      return {
+        numero: e.number, nome: e.name, arquiteto: e.architect || '', pct: envProgress(e.id),
+        etapas: stagesOf(e.id).map(st),
+        portaria: p ? { pessoas_hoje: p.today, pessoas_7_dias: p.week, ultima_entrada: p.last, parado: !!idle } : null,
+        ...(costOn() && envCost(e.id).n ? { custo_reais: Math.round(envCost(e.id).total / 100) } : {}),
+        atualizacoes: (state.obraUpdates || []).filter((u) => String(u.env_id) === String(e.id) && u.created_at.slice(0, 10) >= d14).slice(0, 6)
+          .map((u) => ({ quando: u.created_at.slice(0, 10), etapa: (state.obraStages || []).find((x) => x.id === u.stage_id)?.name || '', situacao: STAGE_STATUS[u.status]?.label || '', pct: u.progress, obs: u.note || '' })),
+      };
+    }),
+  };
+}
+const SIT = { no_prazo: ['✅', 'No prazo', 'pos'], atencao: ['⚠️', 'Atenção', 'warn-t'], critico: ['🚨', 'Crítico', 'neg'] };
+const GRAV = { alta: '🔴', media: '🟠', baixa: '🟡' };
+function analysisHtml(a, when) {
+  const sit = SIT[a.situacao] || SIT.atencao;
+  const ul = (l, f) => (l && l.length ? `<ul style="margin:4px 0 10px;padding-left:18px">${l.map(f).join('')}</ul>` : '<p class="muted small">—</p>');
+  return `<div class="alert ${a.situacao === 'critico' ? 'danger' : a.situacao === 'no_prazo' ? 'info' : 'warn'}"><span class="alert-icon">${sit[0]}</span><div class="alert-text"><b class="${sit[2]}">${sit[1]}</b> — ${esc(a.resumo)}</div></div>
+    <h3 class="sub-h">📅 Previsão</h3><p>${esc(a.previsao)}</p>
+    <h3 class="sub-h">⚠️ Riscos</h3>${ul(a.riscos, (r) => `<li>${GRAV[r.gravidade] || ''} <b>${esc(r.ambiente)}</b>: ${esc(r.problema)}</li>`)}
+    <h3 class="sub-h">📣 Quem cobrar</h3>${ul(a.cobrar, (c) => `<li><b>${esc(c.quem)}</b>: ${esc(c.o_que)}</li>`)}
+    <h3 class="sub-h">🎯 Prioridades da semana</h3>${a.prioridades?.length ? `<ol style="margin:4px 0 10px;padding-left:20px">${a.prioridades.map((p) => `<li>${esc(p)}</li>`).join('')}</ol>` : '<p class="muted small">—</p>'}
+    ${a.pontos_positivos?.length ? `<h3 class="sub-h">👍 Andando bem</h3>${ul(a.pontos_positivos, (p) => `<li>${esc(p)}</li>`)}` : ''}
+    ${when ? `<p class="muted small">Análise de ${esc(when)}</p>` : ''}`;
+}
+function analysisText(a) {
+  const sit = SIT[a.situacao] || SIT.atencao;
+  return [`🏗️ *Obra ${unitName()}${curEd() ? ' ' + curEd() : ''} — ${sit[0]} ${sit[1]}*`, a.resumo, '', `📅 *Previsão:* ${a.previsao}`,
+    a.riscos?.length ? `\n⚠️ *Riscos*\n${a.riscos.map((r) => `${GRAV[r.gravidade] || '•'} ${r.ambiente}: ${r.problema}`).join('\n')}` : '',
+    a.cobrar?.length ? `\n📣 *Cobrar*\n${a.cobrar.map((c) => `• ${c.quem}: ${c.o_que}`).join('\n')}` : '',
+    a.prioridades?.length ? `\n🎯 *Prioridades da semana*\n${a.prioridades.map((p, i) => `${i + 1}. ${p}`).join('\n')}` : ''].filter((x) => x !== '').join('\n');
+}
+function openObraAnalysis() {
+  let last = null; try { last = JSON.parse(localStorage.getItem(AI_LAST_KEY()) || 'null'); } catch { last = null; }
+  let cur = last?.a || null;
+  openModal(`<h2>🤖 Análise da obra</h2>
+    <p class="muted" style="margin-top:-6px">${esc(unitName())}${curEd() ? ' · edição ' + esc(curEd()) : ''}. A IA lê o cronograma, as atualizações do QR Code e as entradas da Portaria e diz o que fazer. Cada análise gasta uns centavos dos créditos.</p>
+    <div id="aiOut">${cur ? analysisHtml(cur, last.when) : '<p class="muted">Toque em <b>Analisar agora</b>.</p>'}</div>
+    <div class="modal-actions"><button type="button" class="btn" id="aiWa" ${cur ? '' : 'hidden'}>📲 WhatsApp</button><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Fechar</button><button type="button" class="btn primary" id="aiGo">🤖 Analisar agora</button></div>`,
+  () => {}, () => {
+    const out = $('#aiOut', modalForm), go = $('#aiGo', modalForm), wa = $('#aiWa', modalForm);
+    wa.addEventListener('click', () => { if (cur) window.open(`https://wa.me/?text=${encodeURIComponent(analysisText(cur))}`, '_blank', 'noopener'); });
+    go.addEventListener('click', async () => {
+      const envs = obraEnvs();
+      if (!envs.some((e) => stagesOf(e.id).length)) { toast('Monte o cronograma dos ambientes primeiro'); return; }
+      go.disabled = true; out.innerHTML = '<div class="rc-loading"><div class="rc-bar" style="width:35%"></div></div><p class="muted small">⏳ Analisando a obra… pode levar até 1 minuto.</p>';
+      try {
+        const hdr = { apikey: cfg().key, Authorization: `Bearer ${await api.token()}`, 'Content-Type': 'application/json' };
+        const body = JSON.stringify({ modo: 'obra', dados: obraSummary() });
+        let r;
+        for (const nm of ['contratos-ler', 'Contratos-ler']) { r = await fetch(`${cfg().url}/functions/v1/${nm}`, { method: 'POST', headers: hdr, body }); if (r.status !== 404) break; }
+        if (r.status === 404) throw new Error('A função de leitura (contratos-ler) não foi encontrada no Supabase.');
+        const j = await r.json().catch(() => ({}));
+        if (/foto ou o PDF/.test(j.error || '')) throw new Error('A função do Supabase ainda é a versão antiga: atualize o código da função contratos-ler (Contratos-ler) com o novo.');
+        if (!r.ok || !j.ok) throw new Error(j.error || 'Não consegui analisar a obra.');
+        if (!j.analise) throw new Error('A função do Supabase ainda é a versão antiga: atualize o código dela (ver instruções).');
+        cur = j.analise;
+        const when = new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+        try { localStorage.setItem(AI_LAST_KEY(), JSON.stringify({ a: cur, when })); } catch { /* ignora */ }
+        out.innerHTML = analysisHtml(cur, when); wa.hidden = false;
+      } catch (e) { out.innerHTML = `<p class="neg">⚠️ ${esc(e.message)}</p>`; }
+      finally { go.disabled = false; }
+    });
+  });
+}
+
+/* =========================================================
+   📄 Relatório semanal da obra (PDF para imprimir/WhatsApp + texto para WhatsApp)
+   ========================================================= */
+function weekData() {
+  const envs = obraEnvs(); const today = todayISO(); const from = addDaysISO(today, -6);
+  const ids = new Set(envs.map((e) => String(e.id)));
+  const ups = (state.obraUpdates || []).filter((u) => ids.has(String(u.env_id)) && dayOf(u.created_at) >= from);
+  const withSt = envs.filter((e) => stagesOf(e.id).length);
+  const overall = withSt.length ? Math.round(withSt.reduce((a, e) => a + envProgress(e.id), 0) / withSt.length) : 0;
+  const late = envs.flatMap((e) => stagesOf(e.id).filter(stageLate).map((s) => ({ e, s })));
+  const idle = envs.filter((e) => envIdle(e.id));
+  const gateOn = !!(state.obraGate && state.obraGate.length);
+  const weekPeople = gateOn ? new Set((state.obraGate || []).filter((x) => ids.has(String(x.env_id)) && dayOf(x.entered_at) >= from).map((x) => x.person_id)).size : null;
+  const rows = envs.map((e) => {
+    const st = stagesOf(e.id); const cur = st.filter((s) => s.status === 'doing' || s.status === 'blocked');
+    const nxt = st.find((s) => s.status === 'todo');
+    const now = !st.length ? 'sem cronograma' : st.every((s) => s.status === 'done') ? 'concluído' : cur.length ? cur.map((s) => `${s.name}${s.status === 'blocked' ? ' (parado)' : s.progress ? ` ${s.progress}%` : ''}`).join(', ') : nxt ? `próxima: ${nxt.name}` : '';
+    return { e, pct: envProgress(e.id), now, late: st.filter(stageLate).length, people: envPeople(e.id)?.week ?? null, ups: ups.filter((u) => String(u.env_id) === String(e.id)).length, idle: !!envIdle(e.id), cost: costOn() ? envCost(e.id).total : null };
+  });
+  return { envs, from, today, ups, overall, late, idle, weekPeople, rows, ms: milestones() };
+}
+function weekText(d) {
+  const L = [`🏗️ *Obra ${unitName()}${curEd() ? ' ' + curEd() : ''} — semana ${shortD(d.from)} a ${shortD(d.today)}*`, `Concluído: *${d.overall}%*`];
+  const nx = d.ms.find((m) => m.status !== 'done' && m.start_date >= d.today); if (nx) L.push(`Próximo marco: ${nx.name} em ${fmtDate(nx.start_date)} (${dateDiffDays(d.today, nx.start_date)} dias)`);
+  if (d.late.length) L.push('', `⚠️ *Atrasadas (${d.late.length})*`, ...d.late.map(({ e, s }) => `• ${e.number || ''} ${e.name}: ${s.name} (devia terminar ${shortD(s.end_date)})`));
+  if (d.idle.length) L.push('', `🚧 *Parados (ninguém entra há ${PARADO_DIAS}+ dias)*`, ...d.idle.map((e) => `• ${e.number || ''} ${e.name}`));
+  L.push('', '📊 *Ambientes*', ...d.rows.map((r) => `${r.e.number || '•'} ${r.e.name}: ${r.pct == null ? '—' : r.pct + '%'}${r.now ? ` · ${r.now}` : ''}`));
+  return L.join('\n');
+}
+async function obraPhotoData(path) {
+  try {
+    if (!photoUrlCache[path] || photoUrlCache[path].t < Date.now() - 40 * 60000) photoUrlCache[path] = { u: await api.signedUrl(path, 'obra'), t: Date.now() };
+    const blob = await (await fetch(photoUrlCache[path].u)).blob();
+    const bmp = await createImageBitmap(blob); const sc = Math.min(1, 700 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    return { data: c.toDataURL('image/jpeg', 0.75), w: c.width, h: c.height };
+  } catch { return null; }
+}
+function weekPdfFile(d, photos) {
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 12, BR = [154, 52, 18];
+  if (typeof ccLogo !== 'undefined' && ccLogo) { const h = 4.2, w = (ccLogo.w / ccLogo.h) * h; doc.addImage(ccLogo.data, 'PNG', M, 4.5, w, h); doc.setFontSize(11); doc.setTextColor(20); doc.text(unitName(), M + w + 1.8, 8.4); }
+  doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(16); doc.text(`Relatório semanal da obra${curEd() ? ' — edição ' + curEd() : ''}`, M, 16);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(80);
+  doc.text(`Semana de ${fmtDate(d.from)} a ${fmtDate(d.today)}`, M, 22);
+  doc.text(`Emitido em ${new Date().toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })} por ${state.me.name}`, W - M, 22, { align: 'right' });
+  doc.setDrawColor(...BR); doc.setLineWidth(0.8); doc.line(M, 25, W - M, 25);
+  const boxes = [['Obra concluída', `${d.overall}%`], ['Etapas atrasadas', String(d.late.length)], ['Ambientes parados', d.weekPeople == null ? '—' : String(d.idle.length)], ['Pessoas na semana', d.weekPeople == null ? '—' : String(d.weekPeople)]];
+  const bw = (W - 2 * M - 9) / 4;
+  boxes.forEach(([l, v], i) => { const x = M + i * (bw + 3); doc.setDrawColor(210); doc.setLineWidth(0.2); doc.roundedRect(x, 29, bw, 14, 1.5, 1.5); doc.setTextColor(100); doc.setFontSize(7.5); doc.text(l, x + 2.5, 33.5); doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text(v, x + 2.5, 40); doc.setFont('helvetica', 'normal'); });
+  const base = { theme: 'plain', margin: { left: M, right: M }, styles: { fontSize: 8, cellPadding: 1.6, textColor: 20, lineColor: 225, lineWidth: { bottom: 0.2 } }, headStyles: { fillColor: [243, 240, 238], fontStyle: 'bold', fontSize: 7.5 } };
+  const title = (t, y) => { if (y > H - 30) { doc.addPage(); y = 16; } doc.setTextColor(...BR); doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text(t, M, y); doc.setDrawColor(...BR); doc.setLineWidth(0.5); doc.line(M, y + 1.5, W - M, y + 1.5); doc.setFont('helvetica', 'normal'); return y + 4; };
+  let y = 50;
+  const nx = d.ms.filter((m) => m.status !== 'done');
+  if (nx.length) { doc.autoTable({ ...base, startY: title('Marcos', y), head: [['Marco', 'Data', 'Faltam']], body: nx.map((m) => [m.name, fmtDate(m.start_date), m.start_date >= d.today ? `${dateDiffDays(d.today, m.start_date)} dia(s)` : 'passou']) }); y = doc.lastAutoTable.finalY + 7; }
+  const head = ['Nº', 'Ambiente', 'Arquiteto', '%', 'Agora', 'Atrasos', ...(d.weekPeople != null ? ['Pessoas'] : []), 'Atualiz.', ...(costOn() ? ['Custo'] : [])];
+  doc.autoTable({ ...base, startY: title('Ambientes', y), head: [head],
+    body: d.rows.map((r) => [r.e.number || '', r.e.name, r.e.architect || '', r.pct == null ? '—' : r.pct + '%', r.now + (r.idle ? ' — PARADO' : ''), r.late || '', ...(d.weekPeople != null ? [r.people ?? ''] : []), r.ups || '', ...(costOn() ? [r.cost ? money(r.cost) : ''] : [])]),
+    columnStyles: { 3: { halign: 'right' } }, didParseCell: (c) => { if (c.section === 'body' && (d.rows[c.row.index].late || d.rows[c.row.index].idle) && c.column.index <= 1) c.cell.styles.textColor = [185, 28, 28]; } });
+  y = doc.lastAutoTable.finalY + 7;
+  if (d.late.length) { doc.autoTable({ ...base, startY: title('Etapas atrasadas', y), head: [['Ambiente', 'Etapa', 'Devia terminar', 'Situação']], body: d.late.map(({ e, s }) => [envLabel(e), s.name, fmtDate(s.end_date), `${STAGE_STATUS[s.status].label}${s.status === 'doing' ? ` ${s.progress}%` : ''}`]) }); y = doc.lastAutoTable.finalY + 7; }
+  if (d.ups.length) { doc.autoTable({ ...base, startY: title('Atualizações da semana', y), head: [['Data', 'Ambiente', 'Etapa', 'Situação', 'Quem', 'Observação']],
+    body: d.ups.slice(0, 80).map((u) => [new Date(u.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }), envLabel(gEnv(u.env_id)), (state.obraStages || []).find((x) => x.id === u.stage_id)?.name || '', `${STAGE_STATUS[u.status]?.label || ''}${u.status === 'doing' && u.progress != null ? ' ' + u.progress + '%' : ''}`, u.author || '', u.note || '']),
+    columnStyles: { 5: { cellWidth: 60 } } }); y = doc.lastAutoTable.finalY + 7; }
+  if (photos.length) {
+    y = title('Fotos da semana', y); const cw = (W - 2 * M - 6) / 3; const ch = cw * 0.75; let i = 0;
+    for (const p of photos) {
+      if (y + ch + 8 > H - 10) { doc.addPage(); y = 16; }
+      const x = M + (i % 3) * (cw + 3); const r = Math.min(cw / p.img.w, ch / p.img.h);
+      doc.addImage(p.img.data, 'JPEG', x, y, p.img.w * r, p.img.h * r);
+      doc.setFontSize(7); doc.setTextColor(80); doc.text(doc.splitTextToSize(p.cap, cw), x, y + ch + 3);
+      i++; if (i % 3 === 0) y += ch + 9;
+    }
+  }
+  const n = doc.getNumberOfPages();
+  for (let k = 1; k <= n; k++) { doc.setPage(k); doc.setFontSize(7); doc.setTextColor(140); doc.text(`CASACOR ${unitName()} · Relatório semanal da obra · página ${k}/${n}`, W / 2, H - 6, { align: 'center' }); }
+  return new File([doc.output('blob')], `obra-${(unitName() || '').toLowerCase()}-${d.today}.pdf`, { type: 'application/pdf' });
+}
+function openWeekReport() {
+  const d = weekData();
+  const nPh = d.ups.reduce((a, u) => a + (u.photos || []).length, 0);
+  openModal(`<h2>📄 Relatório da semana</h2>
+    <p class="muted" style="margin-top:-6px">${esc(unitName())}${curEd() ? ' · edição ' + esc(curEd()) : ''} · ${fmtDate(d.from)} a ${fmtDate(d.today)}</p>
+    <ul class="o-list"><li><span>Obra concluída</span><b>${d.overall}%</b></li><li><span>Etapas atrasadas</span><b class="${d.late.length ? 'neg' : ''}">${d.late.length}</b></li>
+      <li><span>Ambientes parados</span><b class="${d.idle.length ? 'neg' : ''}">${d.weekPeople == null ? '—' : d.idle.length}</b></li><li><span>Atualizações na semana</span><b>${d.ups.length}</b></li><li><span>Fotos na semana</span><b>${nPh}</b></li></ul>
+    <label class="check"><input type="checkbox" id="wrPh" ${nPh ? 'checked' : 'disabled'}><span>Colocar as fotos no PDF (até 12)</span></label>
+    <div class="modal-actions"><button type="button" class="btn" id="wrWa">📲 Resumo no WhatsApp</button><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Fechar</button><button type="button" class="btn primary" id="wrPdf">📄 Gerar PDF</button></div>`,
+  () => {}, () => {
+    $('#wrWa', modalForm).addEventListener('click', () => window.open(`https://wa.me/?text=${encodeURIComponent(weekText(d))}`, '_blank', 'noopener'));
+    $('#wrPdf', modalForm).addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; const lab = btn.textContent;
+      const photos = [];
+      if ($('#wrPh', modalForm).checked) {
+        btn.disabled = true; btn.textContent = 'Juntando as fotos…';
+        for (const u of d.ups) for (const p of u.photos || []) {
+          if (photos.length >= 12) break;
+          const img = await obraPhotoData(p.path);
+          if (img) photos.push({ img, cap: `${gEnv(u.env_id)?.number || ''} ${gEnv(u.env_id)?.name || ''} · ${new Date(u.created_at).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })}` });
+        }
+        btn.disabled = false; btn.textContent = lab;
+      }
+      printPdfFile(() => weekPdfFile(d, photos), btn);
+    });
   });
 }

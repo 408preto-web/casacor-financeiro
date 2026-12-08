@@ -9,6 +9,11 @@
 //   Depois, em Details/Settings da função, DESLIGUE "Verify JWT" (a função confere o login sozinha).
 // Precisa do segredo ANTHROPIC_API_KEY (Edge Functions → Secrets), criado no Claude Console.
 // Só quem é Administrador ou tem "Acesso a Contratos" consegue usar.
+//
+// Também faz a ANÁLISE DA OBRA (botão "🤖 Analisar obra" no app): recebe { modo: 'obra', dados }
+// com o cronograma, as atualizações e as entradas da portaria (já resumidos pelo app) e devolve
+// a opinião: situação geral, riscos por ambiente, quem cobrar e prioridades da semana.
+// Para a obra: Administrador, quem paga, ou equipe da obra (comprador que não é restrito às próprias contas).
 // =====================================================================
 import Anthropic from 'npm:@anthropic-ai/sdk@1.12.0';
 import { betaZodOutputFormat } from 'npm:@anthropic-ai/sdk@1.12.0/helpers/beta/zod';
@@ -43,6 +48,28 @@ const Contrato = z.object({
   observacoes: z.string(),
 });
 
+// Análise da obra (sempre neste formato)
+const Obra = z.object({
+  resumo: z.string(),
+  situacao: z.enum(['no_prazo', 'atencao', 'critico']),
+  previsao: z.string(),
+  riscos: z.array(z.object({ ambiente: z.string(), problema: z.string(), gravidade: z.enum(['alta', 'media', 'baixa']) })),
+  cobrar: z.array(z.object({ quem: z.string(), o_que: z.string() })),
+  prioridades: z.array(z.string()),
+  pontos_positivos: z.array(z.string()),
+});
+const SYSTEM_OBRA = `Você é o engenheiro-coordenador que acompanha a obra da CASACOR (mostra de arquitetura e decoração): cada ambiente é montado por um arquiteto/escritório, e a CASACOR precisa entregar tudo pronto antes da abertura.
+Você recebe, em JSON, a situação da obra de uma franquia e edição: marcos (ex.: abertura), ambientes com etapas (datas previstas, situação, %), últimas atualizações feitas pelo QR Code (com observações) e quantas pessoas a portaria registrou entrando em cada ambiente.
+Responda em português simples, direto, para o dono da empresa e o engenheiro da obra:
+- resumo: 3 a 5 frases sobre como a obra está de verdade (ritmo, o que preocupa, o que vai bem).
+- situacao: no_prazo, atencao ou critico.
+- previsao: se, no ritmo atual, os ambientes ficam prontos até o marco de entrega/abertura; cite datas e quantos dias de folga ou de atraso. Se não houver marco, diga que falta cadastrar.
+- riscos: um item por problema concreto (ambiente pelo número e nome), com gravidade. Exemplos: etapa atrasada, ambiente parado (ninguém entra), etapa "parada" com observação de problema, etapas que dependem de outras, cronograma sem datas, ambiente sem cronograma.
+- cobrar: quem precisa ser cobrado (arquiteto do ambiente, fornecedor, equipe) e o quê, de forma prática.
+- prioridades: as 3 a 6 ações mais importantes para esta semana, em ordem.
+- pontos_positivos: o que está andando bem (curto). Pode ser vazio.
+Use só os dados recebidos; não invente nomes, datas ou números. Se a portaria não tiver dados, não conclua nada sobre presença. Datas no formato DD/MM.`;
+
 const SYSTEM = `Você lê contratos da CASACOR (mostra de arquitetura e design; franquias CASACOR Ceará e CASACOR Piauí): cotas de participação, patrocínios, expositores/fornecedores e locação de espaço.
 As imagens são as páginas de UM contrato, na ordem (página 1, 2, 3…). Leia todas antes de responder.
 Preencha os campos assim:
@@ -71,10 +98,32 @@ Deno.serve(async (req) => {
   const { data: u } = await db.auth.getUser(token);
   if (!u?.user) return json({ error: 'Faça login de novo.' }, 401);
   const { data: me } = await db.from('members').select('role, can_contracts').eq('user_id', u.user.id).single();
-  if (!me || !(me.role === 'admin' || (me.can_contracts && ['member', 'payer'].includes(me.role)))) return json({ error: 'Sem acesso a contratos.' }, 403);
-
-  let body: { files?: { type: string; data: string }[] };
+  let body: { files?: { type: string; data: string }[]; modo?: string; dados?: unknown };
   try { body = await req.json(); } catch { return json({ error: 'Pedido inválido.' }, 400); }
+
+  if (body.modo === 'obra') {
+    const { data: m2 } = await db.from('members').select('role, only_own').eq('user_id', u.user.id).single();
+    if (!m2 || !(['admin', 'payer'].includes(m2.role) || (m2.role === 'member' && !m2.only_own))) return json({ error: 'Sem acesso à obra.' }, 403);
+    const dados = JSON.stringify(body.dados ?? {});
+    if (dados.length > 400_000) return json({ error: 'Dados da obra grandes demais para analisar de uma vez.' }, 413);
+    try {
+      const client = new Anthropic();
+      const msg = await client.beta.messages.parse({
+        model: 'claude-opus-5-5',
+        max_tokens: 12000,
+        system: SYSTEM_OBRA,
+        messages: [{ role: 'user', content: `Hoje é ${new Date().toISOString().slice(0, 10)}. Situação da obra:\n${dados}` }],
+        output_config: { effort: 'medium', format: betaZodOutputFormat(Obra) },
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+      });
+      if (msg.stop_reason === 'refusal') return json({ error: 'A análise foi recusada. Tente de novo.' }, 422);
+      if (msg.stop_reason === 'max_tokens' || !msg.parsed_output) return json({ error: 'Não consegui terminar a análise. Tente de novo.' }, 422);
+      return json({ ok: true, analise: msg.parsed_output, uso: { entrada: msg.usage.input_tokens, saida: msg.usage.output_tokens } });
+    } catch (e) { return aiError(e); }
+  }
+
+  if (!me || !(me.role === 'admin' || (me.can_contracts && ['member', 'payer'].includes(me.role)))) return json({ error: 'Sem acesso a contratos.' }, 403);
   const files = (body.files || []).filter((f) => f && f.data && /^(image\/(jpeg|png|webp|gif)|application\/pdf)$/.test(f.type));
   if (!files.length) return json({ error: 'Mande pelo menos uma foto ou o PDF do contrato.' }, 400);
   if (files.length > 20) return json({ error: 'No máximo 20 páginas por contrato.' }, 400);
@@ -103,11 +152,15 @@ Deno.serve(async (req) => {
     if (msg.stop_reason === 'refusal') return json({ error: 'A leitura foi recusada para esse arquivo. Confira se são mesmo as páginas do contrato.' }, 422);
     if (msg.stop_reason === 'max_tokens' || !msg.parsed_output) return json({ error: 'Não consegui terminar a leitura. Tente com menos páginas por vez ou fotos mais nítidas.' }, 422);
     return json({ ok: true, contrato: msg.parsed_output, uso: { entrada: msg.usage.input_tokens, saida: msg.usage.output_tokens } });
-  } catch (e) {
+  } catch (e) { return aiError(e); }
+});
+
+function aiError(e: unknown) {
+  {
     const status = (e as { status?: number }).status;
     if (status === 401) return json({ error: 'A chave da Anthropic está errada ou foi apagada. Confira o segredo ANTHROPIC_API_KEY.' }, 500);
     if (status === 402 || /credit|billing|balance/i.test(String((e as Error).message))) return json({ error: 'Os créditos da Anthropic acabaram. Coloque mais créditos no Claude Console (Billing).' }, 402);
     if (status === 429) return json({ error: 'Muitas leituras ao mesmo tempo. Espere um minuto e tente de novo.' }, 429);
     return json({ error: 'Falha na leitura: ' + String((e as Error).message || e).slice(0, 200) }, 500);
   }
-});
+}

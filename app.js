@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 87; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 88; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -508,6 +508,18 @@ function similarPending(supplier, cents, date) {
     .sort((a, b) => Math.abs(a.cents - cents) - Math.abs(b.cents - cents))[0] || null;
 }
 const dupQuestion = (d, ok) => `Já existe uma conta a pagar parecida:\n\n${d.supplier} — ${money(d.cents)} — vence ${fmtDate(d.due_date)}${d.payroll_ref ? ' (folha)' : ''}\n\nSe é o mesmo pagamento (ex.: pagamento antecipado), toque OK para ${ok} — sem duplicar.\nToque Cancelar para lançar uma conta nova mesmo assim.`;
+/** Ambiente da obra na conta (custo por ambiente): só depois do supabase-obra-forte.sql. */
+const billEnvOn = () => state.bills.some((b) => 'env_id' in b);
+function billEnvField(b) {
+  if (!billEnvOn() || typeof envsSorted !== 'function') return '';
+  const envs = envsSorted(); if (!envs.length && !b.env_id) return '';
+  const cur = b.env_id && !envs.some((e) => String(e.id) === String(b.env_id)) ? gEnv(b.env_id) : null;
+  const multiEd = new Set(envs.map((e) => String(e.edition || ''))).size > 1;
+  const lab = (e) => `${multiEd && e.edition ? `[${e.edition}] ` : ''}${e.number ? e.number + ' · ' : ''}${e.name}`;
+  return `<label class="field full"><span>🏗️ Ambiente da obra (opcional)</span><select name="env_id"><option value="">— não é de um ambiente —</option>${[...(cur ? [cur] : []), ...envs].map((e) => `<option value="${e.id}" ${String(e.id) === String(b.env_id || '') ? 'selected' : ''}>${esc(lab(e))}</option>`).join('')}</select>
+    <small class="muted">Para saber quanto cada ambiente custa para a CASACOR.</small></label>`;
+}
+
 /** Última escolha do comprador ao lançar: pedido de compra ou conta já combinada. */
 const launchKind = () => { try { return localStorage.getItem('casacor:launchKind') === 'requested' ? 'requested' : 'approved'; } catch { return 'approved'; } };
 const pendingBills = () => state.bills.filter((b) => b.status === 'pending' && isApproved(b));
@@ -1096,6 +1108,7 @@ function openBillForm(bill, defaults = {}) {
         : `<b>Esta franquia (${esc(unitName())}) ainda não tem áreas.</b> Peça para a administração criá-las em Ajustes.`}</div>` : ''}
       <label class="field ${catsOn() ? '' : 'full'}"><span>Área *</span><select name="area_id" required><option value="">Escolha…</option>${state.areas.filter((a) => a.active || String(a.id) === String(b.area_id)).map((a) => `<option value="${a.id}" ${String(a.id) === String(b.area_id) ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
       ${catsOn() ? `<label class="field"><span>Categoria *</span><select name="category" id="bCat" ${b.area_id ? '' : 'disabled'}>${catOptions(b.area_id, b.category)}</select></label>` : ''}
+      ${billEnvField(b)}
       <label class="field full"><span>Descrição ${catsOn() ? '(detalhe, opcional)' : '(o que está pagando)'}</span><input name="description" value="${esc(b.description)}" placeholder="Ex.: convites da abertura, tinta do ambiente 3, salário de março…"></label>
       ${billItemsField(b.items || [])}
       <label class="field"><span>Valor (R$) *</span><input class="amount-input" name="amount" inputmode="decimal" placeholder="0,00" value="${b.cents ? centsToInput(b.cents) : ''}" required autocomplete="off"></label>
@@ -1154,6 +1167,7 @@ function openBillForm(bill, defaults = {}) {
       pix_key: method === 'pix' ? fd.get('pix_key').trim() : '', boleto_code: method === 'boleto' ? fd.get('boleto_code').trim() : '',
       bank_info: method === 'transferencia' ? fd.get('bank_info').trim() : '', card_id: card ? card.id : null, notes: fd.get('notes').trim(),
     };
+    if (billEnvOn() && fd.has('env_id')) base.env_id = fd.get('env_id') ? Number(fd.get('env_id')) : null;
     if (!base.supplier || !base.area_id) { toast('Preencha fornecedor e área'); return false; }
     if (!isEdit && state.approvalOn && state.me.role === 'member') { base.approval = fd.get('launch_kind') === 'approved' ? 'approved' : 'requested'; try { localStorage.setItem('casacor:launchKind', base.approval); } catch { /* ignora */ } }
     if (catsOn()) {

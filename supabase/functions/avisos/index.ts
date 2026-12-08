@@ -4,6 +4,7 @@
 // Como criar: Supabase → Edge Functions → Deploy a new function → Via Editor →
 //   nome: avisos → cole este arquivo → Deploy.
 //   Depois, em Details/Settings da função, DESLIGUE "Enforce JWT verification" (Verify JWT).
+// Também avisa a obra: etapas atrasadas e ambientes parados (Portaria sem ninguém há 3+ dias).
 // Ela é chamada: todo dia às 8h pelo agendamento (supabase-avisos.sql), pelo app para
 // preparar as chaves (?setup=1) e para o aviso de teste (?test=1).
 // =====================================================================
@@ -36,8 +37,33 @@ async function send(cfg: any, sub: any, payload: object) {
   }
 }
 
+/** Obra de uma franquia (edição mais nova): etapas atrasadas e ambientes parados (Portaria sem ninguém há 3+ dias). */
+function obraNotice(u: string, ob: any, today: string): string {
+  if (!ob) return '';
+  const envs = (ob.envs || []).filter((e: any) => (e.unit || 'ce') === u && e.active);
+  if (!envs.length) return '';
+  const ed = [...new Set(envs.map((e: any) => String(e.edition || '')))].sort().reverse()[0] as string;
+  const mine = envs.filter((e: any) => String(e.edition || '') === ed);
+  const num = (e: any) => e.number || e.name;
+  const stOf = (id: any) => (ob.stages || []).filter((s: any) => String(s.env_id) === String(id));
+  const late = (s: any) => s.status !== 'done' && s.end_date && s.end_date < today;
+  const shouldStart = (s: any) => s.status === 'todo' && s.start_date && s.start_date <= today;
+  const lateEnvs = mine.filter((e: any) => stOf(e.id).some(late));
+  const lateCount = mine.reduce((a: number, e: any) => a + stOf(e.id).filter(late).length, 0);
+  const gate = (ob.gate || []).filter((g: any) => (g.unit || 'ce') === u);
+  const day = (iso: string) => ymd(new Date(iso));
+  const lim = ymd(new Date(Date.parse(today + 'T12:00:00Z') - 2 * 864e5)); // hoje e os 2 dias anteriores
+  const idle = gate.length ? mine.filter((e: any) => stOf(e.id).some((s: any) => s.status === 'doing' || late(s) || shouldStart(s))
+    && !gate.some((g: any) => String(g.env_id) === String(e.id) && day(g.entered_at) >= lim)) : [];
+  const parts = [
+    lateCount ? `${lateCount} etapa(s) atrasada(s) (amb. ${lateEnvs.map(num).join(', ')})` : '',
+    idle.length ? `${idle.length} ambiente(s) parado(s) há 3+ dias (amb. ${idle.map(num).join(', ')})` : '',
+  ].filter(Boolean);
+  return parts.length ? `🏗️ Obra${ed ? ' ' + ed : ''}: ${parts.join(' · ')}` : '';
+}
+
 /** Mensagens do dia para uma pessoa (pela função e pelas franquias dela). */
-function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string) {
+function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string, ob: any = null) {
   const out: string[] = [];
   const myUnits: string[] = Array.isArray(m.units) && m.units.length ? m.units : ['ce'];
   const uname = (c: string) => units.find((u) => u.code === c)?.name || c;
@@ -54,6 +80,10 @@ function noticesFor(m: any, bills: any[], units: any[], employees: any[], today:
       if (parts.length) out.push(`${tag}${parts.join(' · ')}`);
       const req = mine.filter((b) => b.approval === 'requested');
       if (req.length) out.push(`${tag}${req.length} solicitação(ões) de compra para aprovar (${sum(req)})`);
+    }
+    // Obra: quem acompanha a obra no app (comprador restrito às próprias contas não recebe)
+    if (['member', 'payer', 'admin'].includes(m.role) && !m.only_own) {
+      const o = obraNotice(u, ob, today); if (o) out.push(`${tag}${o}`);
     }
     const hr = m.role === 'admin' || m.can_hr;
     const day = Number(today.slice(8)); const ym = today.slice(0, 7);
@@ -97,10 +127,20 @@ Deno.serve(async (req) => {
     db.from('bills').select('id,unit,status,approval,amount,due_date,payroll_ref,employee_id').neq('status', 'cancelled'),
     db.from('units').select('*'), db.from('employees').select('id,unit,pay_type,status,admission_date,first_pay_percent'),
   ]);
+  // Obra (se a parte de obra estiver ativa): ambientes, etapas e entradas da portaria dos últimos 3 dias
+  let ob: any = null;
+  try {
+    const since = new Date(Date.parse(today + 'T03:00:00Z') - 2 * 864e5).toISOString();
+    const [e1, s1, g1] = await Promise.all([
+      db.from('gate_envs').select('*'), db.from('obra_stages').select('env_id,status,start_date,end_date'),
+      db.from('gate_entries').select('unit,env_id,entered_at').gte('entered_at', since),
+    ]);
+    if (!e1.error && !s1.error) ob = { envs: e1.data, stages: s1.data, gate: g1.error ? [] : g1.data };
+  } catch { ob = null; }
   let sent = 0;
   for (const m of members || []) {
     const mySubs = (subs || []).filter((s: any) => s.user_id === m.user_id); if (!mySubs.length) continue;
-    const lines = noticesFor(m, bills || [], units || [], employees || [], today); if (!lines.length) continue;
+    const lines = noticesFor(m, bills || [], units || [], employees || [], today, ob); if (!lines.length) continue;
     for (const s of mySubs) if (await send(cfg, s, { title: 'CASACOR — avisos de hoje', body: lines.join('\n'), url: './' })) sent++;
   }
   return json({ ok: true, sent });
