@@ -13,7 +13,7 @@
 // Também faz a ANÁLISE DA OBRA (botão "🤖 Analisar obra" no app): recebe { modo: 'obra', dados }
 // com o cronograma, as atualizações e as entradas da portaria (já resumidos pelo app) e devolve
 // a opinião: situação geral, riscos por ambiente, quem cobrar e prioridades da semana.
-// Para a obra: Administrador, quem paga, ou equipe da obra (comprador que não é restrito às próprias contas).
+// Para a obra: Administrador, quem paga, ou comprador que vê todas as contas (o mesmo que vê a obra no app).
 // =====================================================================
 import Anthropic from 'npm:@anthropic-ai/sdk@1.12.0';
 import { betaZodOutputFormat } from 'npm:@anthropic-ai/sdk@1.12.0/helpers/beta/zod';
@@ -102,8 +102,8 @@ Deno.serve(async (req) => {
   try { body = await req.json(); } catch { return json({ error: 'Pedido inválido.' }, 400); }
 
   if (body.modo === 'obra') {
-    const { data: m2 } = await db.from('members').select('role, only_own').eq('user_id', u.user.id).single();
-    if (!m2 || !(['admin', 'payer'].includes(m2.role) || (m2.role === 'member' && !m2.only_own))) return json({ error: 'Sem acesso à obra.' }, 403);
+    const { data: m2 } = await db.from('members').select('*').eq('user_id', u.user.id).single();
+    if (!m2 || !(['admin', 'payer'].includes(m2.role) || (m2.role === 'member' && (m2.see_all || m2.only_own === undefined)))) return json({ error: 'Sem acesso à obra.' }, 403);
     const dados = JSON.stringify(body.dados ?? {});
     if (dados.length > 400_000) return json({ error: 'Dados da obra grandes demais para analisar de uma vez.' }, 413);
     try {
