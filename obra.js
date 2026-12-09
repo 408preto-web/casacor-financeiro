@@ -24,7 +24,8 @@ const QR_CHOICES = [
 const QR_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
 const oui = { tab: 'cron', open: {}, envF: '', ed: null };
 
-const canObra = () => ['member', 'payer', 'admin'].includes(state.me?.role) && !ownOnly();
+/* Quem vê a obra: Pagador, Administrador, Comprador que vê todas, ou quem tem "Acesso à Obra" (engenheiro: sem contas e sem valores). */
+const canObra = () => (['member', 'payer', 'admin'].includes(state.me?.role) && !ownOnly()) || (state.me?.role === 'member' && !!state.me?.can_obra);
 const bySortStage = (a, b) => (a.sort - b.sort) || String(a.start_date || '9').localeCompare(String(b.start_date || '9')) || a.name.localeCompare(b.name);
 const stagesOf = (envId) => (state.obraStages || []).filter((s) => String(s.env_id) === String(envId)).sort(bySortStage);
 /* Edição da obra (2026, 2027…): vem do campo "Edição" dos ambientes da Portaria. */
@@ -57,6 +58,10 @@ async function loadObra() {
     Object.assign(state, { obraStages: st, obraUpdates: up, obraMissing: false });
   } catch (e) {
     if (/não foi configurado/.test(e.message)) state.obraMissing = true; else throw e;
+  }
+  // Engenheiro com "Acesso à Obra" não tem a Portaria: carrega só os ambientes
+  if (!canGate()) {
+    try { state.gateEnvs = await api.select('gate_envs', 'select=*'); } catch { state.gateEnvs = []; }
   }
   // Quem entrou em cada ambiente (Portaria), para cruzar com o cronograma
   try {
@@ -505,7 +510,7 @@ function openPublicStage(token, s, author) {
    🤖 Análise da obra pela IA (mesma função "contratos-ler" no Supabase, modo obra)
    O app resume a obra da edição (cronograma, atualizações, portaria) e a IA devolve a opinião.
    ========================================================= */
-const canAnalyze = () => ['admin', 'payer', 'member'].includes(state.me?.role) && !ownOnly();
+const canAnalyze = () => canObra();
 const AI_LAST_KEY = () => `casacor:obra:ia:${state.unit || ''}:${curEd()}`;
 function obraSummary() {
   const envs = obraEnvs(); const today = todayISO(); const d14 = addDaysISO(today, -13);

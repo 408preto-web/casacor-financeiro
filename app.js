@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 88; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 89; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -845,9 +845,9 @@ function renderEquipe() {
   const row = (m) => `<li class="member-row">
       <div class="avatar">${esc((m.name || '?').charAt(0).toUpperCase())}</div>
       <div class="tx-main"><div class="tx-title">${esc(m.name)}${m.user_id === state.me.user_id ? ' <span class="muted">(você)</span>' : ''}</div>
-        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
+        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && m.can_obra && !m.see_all ? ' · <span class="badge open">🏗️ obra</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
         ${isAdmin() && unitsOn() && myUnits().length > 1 && m.user_id !== state.me.user_id && (state.unitStrict || m.role !== 'admin') ? `<div class="unit-checks small">${myUnits().map((u) => `<label class="check"><input type="checkbox" data-munit="${m.user_id}" value="${u.code}" ${(m.units || []).includes(u.code) ? 'checked' : ''} ${canManage(m) ? '' : 'disabled'}><span>${esc(u.name)}</span></label>`).join('')}</div>` : ''}</div>
-      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'can_contracts' in m ? `<label class="check hr-toggle"><input type="checkbox" data-ctacc="${m.user_id}" ${m.can_contracts ? 'checked' : ''}><span>Acesso a Contratos</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
+      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'can_contracts' in m ? `<label class="check hr-toggle"><input type="checkbox" data-ctacc="${m.user_id}" ${m.can_contracts ? 'checked' : ''}><span>Acesso a Contratos</span></label>` : ''}${m.role === 'member' && 'can_obra' in m && !m.see_all ? `<label class="check hr-toggle"><input type="checkbox" data-obacc="${m.user_id}" ${m.can_obra ? 'checked' : ''}><span>Acesso à Obra</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
     </li>`;
   return `
   ${isAdmin() && pending.length ? `<div class="card attention"><h2>⏳ Aguardando sua aprovação</h2><ul class="tx-list">${pending.map((m) => `<li class="member-row">
@@ -862,7 +862,7 @@ function renderEquipe() {
     <h2>Equipe</h2>
     <ul class="tx-list">${active.map(row).join('')}</ul>
     <div class="role-help muted small">
-      <b>Comprador:</b> ${ownOn() ? 'lança contas e vê <b>só as que ele lançou</b> (sem portaria e obra) — marque <b>"Vê todas as contas"</b> para quem acompanha o financeiro sem pagar.' : 'lança contas e acompanha tudo.'} · <b>Pagador:</b> lança, marca como pago e <b>vê tudo</b>. · <b>Administrador:</b> também aprova pessoas e altera configurações — <b>só nas franquias marcadas para ele</b> (ex.: administrador só do Piauí).
+      <b>Comprador:</b> ${ownOn() ? 'lança contas e vê <b>só as que ele lançou</b> (sem portaria e obra) — marque <b>"Vê todas as contas"</b> para quem acompanha o financeiro sem pagar, ou <b>"Acesso à Obra"</b> para o engenheiro (vê a obra, sem as contas e sem valores).' : 'lança contas e acompanha tudo.'} · <b>Pagador:</b> lança, marca como pago e <b>vê tudo</b>. · <b>Administrador:</b> também aprova pessoas e altera configurações — <b>só nas franquias marcadas para ele</b> (ex.: administrador só do Piauí).
       <br><b>🔒 Acesso ao RH:</b> vê funcionários, salários e a folha (o administrador sempre tem).
     </div>
   </div>
@@ -965,6 +965,12 @@ function bindView() {
       try {
         await api.update('members', `user_id=eq.${c.dataset.ctacc}`, { can_contracts: c.checked });
         toast(c.checked ? '💼 Acesso a Contratos liberado' : 'Acesso a Contratos retirado'); await loadAll({ quiet: true }); render();
+      } catch (e) { toast(e.message); render(); }
+    }));
+    $$('[data-obacc]', v).forEach((c) => c.addEventListener('change', async () => {
+      try {
+        await api.update('members', `user_id=eq.${c.dataset.obacc}`, { can_obra: c.checked });
+        toast(c.checked ? '🏗️ Acesso à Obra liberado (sem contas e sem valores)' : 'Acesso à Obra retirado'); await loadAll({ quiet: true }); render();
       } catch (e) { toast(e.message); render(); }
     }));
     $$('[data-seeall]', v).forEach((c) => c.addEventListener('change', async () => {

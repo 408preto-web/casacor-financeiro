@@ -82,7 +82,7 @@ function noticesFor(m: any, bills: any[], units: any[], employees: any[], today:
       if (req.length) out.push(`${tag}${req.length} solicitação(ões) de compra para aprovar (${sum(req)})`);
     }
     // Obra: quem vê a obra no app (comprador que vê só o que lança não recebe)
-    if (['payer', 'admin'].includes(m.role) || (m.role === 'member' && (m.see_all || m.only_own === undefined))) {
+    if (['payer', 'admin'].includes(m.role) || (m.role === 'member' && (m.see_all || m.only_own === undefined || m.can_obra))) {
       const o = obraNotice(u, ob, today); if (o) out.push(`${tag}${o}`);
     }
     const hr = m.role === 'admin' || m.can_hr;

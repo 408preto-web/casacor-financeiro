@@ -103,7 +103,7 @@ Deno.serve(async (req) => {
 
   if (body.modo === 'obra') {
     const { data: m2 } = await db.from('members').select('*').eq('user_id', u.user.id).single();
-    if (!m2 || !(['admin', 'payer'].includes(m2.role) || (m2.role === 'member' && (m2.see_all || m2.only_own === undefined)))) return json({ error: 'Sem acesso à obra.' }, 403);
+    if (!m2 || !(['admin', 'payer'].includes(m2.role) || (m2.role === 'member' && (m2.see_all || m2.only_own === undefined || m2.can_obra)))) return json({ error: 'Sem acesso à obra.' }, 403);
     const dados = JSON.stringify(body.dados ?? {});
     if (dados.length > 400_000) return json({ error: 'Dados da obra grandes demais para analisar de uma vez.' }, 413);
     try {
