@@ -4,7 +4,7 @@
    Obra — cronograma por ambiente (os mesmos ambientes da Portaria),
    QR Code em cada ambiente e atualização pelo celular de quem está na obra.
    - Equipe (login): monta etapas e datas, vê o cronograma, imprime os QR Codes.
-   - Quem escaneia o QR (sem login): informa o andamento das etapas daquele ambiente.
+   - Quem escaneia o QR (equipe da obra, com login): informa o andamento das etapas daquele ambiente.
    Usa as funções e o estado globais de app.js / portaria.js.
    ========================================================= */
 
@@ -229,7 +229,7 @@ function obraQrTab() {
   if (!envs.length) return '<div class="card"><div class="empty">Cadastre os ambientes em <b>Portaria → Ambientes</b> primeiro.</div></div>';
   if (!envs[0].qr_token) return '<div class="card"><div class="empty">Rode o script <b>supabase-obra.sql</b> para gerar os QR Codes.</div></div>';
   return `<div class="card"><div class="card-head"><h2>🔳 QR Codes dos ambientes</h2><button class="btn primary" id="oPrintQr">🖨️ Imprimir todos</button></div>
-    <p class="muted">Imprima e cole na entrada de cada ambiente. Quem estiver na obra aponta a câmera do celular, toca na etapa e diz como está — sem precisar de senha.
+    <p class="muted">Imprima e cole na entrada de cada ambiente. Quem é da equipe da obra (com "Acesso à Obra" ou administração) aponta a câmera do celular, entra com o login na primeira vez, toca na etapa e diz como está. Quem não é da equipe não consegue alterar nada.
     Cada QR só atualiza o próprio ambiente.</p></div>
     <div class="o-qrs mt">${envs.map((e) => `<div class="card o-qr"><div class="o-qr-img" data-qrsvg="${e.id}"></div>
       <div><b>${e.number ? esc(e.number) + ' · ' : ''}${esc(e.name)}</b><small>${esc(e.architect || '')}</small></div>
@@ -398,7 +398,7 @@ async function printQrSheet(envs) {
     <div class="qr-brand"><img src="icons/casacor.png" alt="CASACOR"><b>${esc(unitName())}</b></div>
     <div class="qr-num">${esc(e.number || '')}</div><div class="qr-name">${esc(e.name)}</div><div class="qr-arch">${esc(e.architect || '')}</div>
     <div class="qr-code">${qrSvg(qrUrl(e))}</div>
-    <div class="qr-help">📱 Aponte a câmera do celular<br>para atualizar a obra deste ambiente</div></div>`).join('')}</div>`;
+    <div class="qr-help">📱 Equipe CASACOR: aponte a câmera<br>para atualizar a obra deste ambiente</div></div>`).join('')}</div>`;
   const done = () => { document.body.classList.remove('printing'); area.innerHTML = ''; };
   document.body.classList.add('printing');
   window.addEventListener('afterprint', done, { once: true });
@@ -432,24 +432,52 @@ function bindObra(v) {
 }
 
 /* =========================================================
-   Página do QR Code (sem login): quem está na obra atualiza o ambiente
+   Página do QR Code: só a equipe da obra (com login) atualiza o ambiente
    ========================================================= */
 const OP_NAME_KEY = 'casacor:obra:nome';
+const opShell = (inner) => `<div class="op"><div class="op-head"><span class="cc-logo big"><img src="icons/casacor.png" alt="CASACOR" class="cc-word"></span></div>${inner}</div>`;
+/** Sem login: aviso para quem não é da equipe e o login de quem é. */
+function obraQrLogin(token, msg = '') {
+  const g = $('#gate');
+  g.innerHTML = opShell(`<div class="card op-lock"><h2>🔒 Atualização da obra</h2>
+      <p>Só a <b>equipe da obra da CASACOR</b> atualiza o andamento por este QR Code.</p>
+      <p class="muted">É arquiteto ou fornecedor? <b>Fale com a administração CASACOR.</b></p></div>
+    <form id="opLogin" class="card form-grid one"><h3 class="g-h" style="margin:0">Sou da equipe: entrar</h3>
+      <label class="field"><span>E-mail</span><input name="email" type="email" autocomplete="username" inputmode="email" autocapitalize="off" required></label>
+      <label class="field"><span>Senha</span><input name="password" type="password" autocomplete="current-password" required></label>
+      ${msg ? `<p class="gate-msg">${esc(msg)}</p>` : ''}
+      <button class="btn primary big">Entrar</button></form>`);
+  $('#opLogin').addEventListener('submit', async (e) => {
+    e.preventDefault(); const fd = new FormData(e.target);
+    const btn = $('button.primary', e.target); btn.disabled = true; btn.textContent = 'Aguarde…';
+    try { await api.signIn(fd.get('email').trim(), fd.get('password')); obraPublicPage(token); }
+    catch (err) { obraQrLogin(token, err.message); }
+  });
+}
 async function obraPublicPage(token, msg = '') {
   $('#app').hidden = true; $('#fab').hidden = true;
   const g = $('#gate'); g.hidden = false; g.classList.add('op-gate');
+  if (!api.session()) return obraQrLogin(token);
   g.innerHTML = '<div class="op"><div class="empty">Carregando…</div></div>';
   let info;
-  try { info = await api.publicRpc('obra_info', { p_token: token }); }
-  catch (e) { g.innerHTML = `<div class="op"><div class="card"><h2>QR Code</h2><p>${esc(e.message)}</p><a class="btn" href="./">Abrir o sistema</a></div></div>`; return; }
-  let name = ''; try { name = localStorage.getItem(OP_NAME_KEY) || ''; } catch { /* ignora */ }
+  try { info = await api.rpc('obra_info', { p_token: token }); }
+  catch (e) {
+    if (/login|JWT|sess/i.test(e.message)) return obraQrLogin(token, 'Entre de novo para continuar.');
+    g.innerHTML = opShell(`<div class="card op-lock"><h2>🔒 Atualização da obra</h2><p>${esc(e.message)}</p>
+      <p class="muted">Se você é da equipe e deveria ter acesso, peça para a administração liberar <b>"Acesso à Obra"</b> no seu nome.</p>
+      <div class="row-actions"><a class="btn" href="./">Abrir o sistema</a><button type="button" class="btn" id="opOut">Entrar com outro login</button></div></div>`);
+    $('#opOut').addEventListener('click', () => { api.signOut(); obraQrLogin(token); });
+    return;
+  }
+  let name = info.me || ''; if (!name) { try { name = localStorage.getItem(OP_NAME_KEY) || ''; } catch { /* ignora */ } }
+  if (!name) name = (api.session()?.user?.email || '').split('@')[0];
   const env = info.env; const stages = info.stages || [];
   const today = todayISO();
   g.innerHTML = `<div class="op">
     <div class="op-head"><span class="cc-logo big"><img src="icons/casacor.png" alt="CASACOR" class="cc-word"><b>${esc(info.unit || '')}</b></span>
       <div class="op-env">${env.number ? `<b class="g-num">${esc(env.number)}</b>` : ''}<div><b>${esc(env.name)}</b><small>${esc(env.architect || '')}</small></div></div></div>
     ${msg ? `<div class="op-ok">${esc(msg)}</div>` : ''}
-    <label class="field"><span>Seu nome</span><input id="opName" class="g-input" value="${esc(name)}" placeholder="Ex.: José — mestre de obras" autocomplete="name" autocapitalize="words"></label>
+    <p class="muted small op-who">👷 Atualizando como <b>${esc(name)}</b></p>
     <h3 class="g-h">Toque na etapa para dizer como está</h3>
     ${stages.length ? `<ul class="op-stages">${stages.map((s) => {
       const late = s.status !== 'done' && s.end_date && s.end_date < today;
@@ -458,16 +486,11 @@ async function obraPublicPage(token, msg = '') {
         <span class="st-chip ${late ? 'late' : s.status}">${STAGE_STATUS[s.status].icon} ${late ? 'Atrasada' : STAGE_STATUS[s.status].label}</span>
         <span class="o-bar"><i style="width:${s.status === 'done' ? 100 : s.progress}%"></i></span>
         <span class="muted small">${s.start_date ? `Previsto ${shortD(s.start_date)} a ${shortD(s.end_date || s.start_date)}` : 'Sem data prevista'}${s.updated_by ? ` · último: ${esc(s.updated_by)}` : ''}</span></button></li>`;
-    }).join('')}</ul>` : '<div class="card"><div class="empty small">O cronograma deste ambiente ainda não foi montado. Avise a administração da obra.</div></div>'}
+    }).join('')}</ul>` : '<div class="card"><div class="empty small">O cronograma deste ambiente ainda não foi montado. Monte as etapas na aba Obra do sistema.</div></div>'}
     ${(info.recent || []).length ? `<h3 class="g-h">Últimas atualizações</h3><ul class="op-recent">${info.recent.map((u) => `<li><b>${esc(u.stage || '')}</b> · ${STAGE_STATUS[u.status]?.icon || ''} ${esc(STAGE_STATUS[u.status]?.label || '')}${u.status === 'doing' && u.progress != null ? ' ' + u.progress + '%' : ''}${u.note ? ` — “${esc(u.note)}”` : ''}<small>${esc(u.author)} · ${new Date(u.created_at).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</small></li>`).join('')}</ul>` : ''}
-    <p class="op-foot"><a href="./" class="link-btn">Sou da equipe: abrir o sistema</a></p>
+    <p class="op-foot"><a href="./" class="link-btn">Abrir o sistema</a></p>
   </div>`;
-  $$('[data-opst]', g).forEach((b) => b.addEventListener('click', () => {
-    const nm = $('#opName').value.trim();
-    if (nm.length < 2) { toast('Escreva seu nome primeiro'); $('#opName').focus(); return; }
-    try { localStorage.setItem(OP_NAME_KEY, nm); } catch { /* ignora */ }
-    openPublicStage(token, stages.find((s) => s.id === b.dataset.opst), nm);
-  }));
+  $$('[data-opst]', g).forEach((b) => b.addEventListener('click', () => openPublicStage(token, stages.find((s) => s.id === b.dataset.opst), name)));
 }
 
 function openPublicStage(token, s, author) {
@@ -491,11 +514,11 @@ function openPublicStage(token, s, author) {
       try {
         const small = await prepareFile(f);
         const path = `${token}/${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}.jpg`;
-        await api.publicUpload(path, small, 'obra'); paths.push(path);
+        await api.upload(path, small, 'obra'); paths.push(path);
       } catch { photoFail = true; }
     }
     const progress = st === 'doing' ? Math.max(Number(s.progress) || 0, pc) : pc;
-    await api.publicRpc('obra_post', { p_token: token, p_stage: s.id, p_status: st, p_progress: progress, p_note: note, p_author: author, p_photos: paths });
+    await api.rpc('obra_post', { p_token: token, p_stage: s.id, p_status: st, p_progress: progress, p_note: note, p_author: author, p_photos: paths });
     setTimeout(() => obraPublicPage(token, `✅ Obrigado, ${author.split(' ')[0]}! "${s.name}" atualizada${photoFail ? ' (a foto não foi enviada)' : ''}.`), 0);
   }, () => {
     $$('[data-opc]', modalForm).forEach((b) => b.addEventListener('click', () => {

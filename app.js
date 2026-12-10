@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 89; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 90; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -380,7 +380,7 @@ async function boot() {
     history.replaceState(null, '', location.pathname);
     return gateNewPassword(h.get('access_token'));
   }
-  // QR Code de um ambiente da obra: página própria, sem login
+  // QR Code de um ambiente da obra: página própria (só a equipe da obra, com login)
   if (h.get('obra')) return obraPublicPage(h.get('obra'));
   if (h.get('convite')) {
     sessionStorage.setItem(INVITE_KEY, JSON.stringify({ token: h.get('convite'), name: h.get('nome') || '', role: h.get('funcao') || '', unit: h.get('franquia') || '' }));

@@ -760,6 +760,8 @@ button.chip { cursor: pointer; }
 .op-stage .st-chip { justify-self: start; font-size: 13px; }
 .op-recent { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 14px; }
 .op-recent small { display: block; color: var(--muted); }
+.op-lock h2 { margin-top: 0; }
+.op-who { margin: -4px 0 0; }
 .op-foot { text-align: center; margin: 10px 0 30px; }
 .op-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0 12px; }
 .op-choice { display: grid; justify-items: center; gap: 2px; padding: 14px 6px; border-radius: 14px; border: 2px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-weight: 700; font-size: 16px; cursor: pointer; }
