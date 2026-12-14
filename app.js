@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 93; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 94; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -845,7 +845,7 @@ function renderEquipe() {
   const active = state.members.filter((m) => !['pending', 'blocked'].includes(m.role));
   const blocked = state.members.filter((m) => m.role === 'blocked');
   const roleSel = (m) => `<select data-role="${m.user_id}" ${isAdmin() ? '' : 'disabled'}>${['member', 'payer', 'admin', 'gate', 'blocked'].map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${ROLES[r].label}</option>`).join('')}</select>`;
-  const row = (m) => `<li class="member-row">
+  const row = (m) => `<li class="member-row${isAdmin() && canManage(m) ? ' member-wide' : ''}">
       <div class="avatar">${esc((m.name || '?').charAt(0).toUpperCase())}</div>
       <div class="tx-main"><div class="tx-title">${esc(m.name)}${m.user_id === state.me.user_id ? ' <span class="muted">(você)</span>' : ''}</div>
         <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && m.can_obra && !m.see_all ? ' · <span class="badge open">🏗️ obra</span>' : ''}${m.role !== 'admin' && m.view_only ? ' · <span class="badge">👁️ só visualiza</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>

@@ -440,6 +440,9 @@ button.chip { cursor: pointer; }
 .member-row { display: grid; grid-template-columns: 40px 1fr auto; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .member-row:last-child { border-bottom: 0; }
 .member-row .row-actions { align-items: center; }
+.member-row.member-wide { grid-template-columns: 40px 1fr; }
+.member-row.member-wide .row-actions { grid-column: 2 / -1; justify-content: flex-start; gap: 6px 14px; }
+.member-row.member-wide .row-actions .btn { width: auto; flex: 0 0 auto; }
 .member-row select { min-height: 38px; padding: 6px 10px; width: auto; font-size: 14px; }
 .avatar { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); }
 .card.attention { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
@@ -451,7 +454,7 @@ button.chip { cursor: pointer; }
   .detail { grid-template-columns: 1fr; gap: 2px; }
   .detail dd { margin-bottom: 8px; }
   .member-row { grid-template-columns: 40px 1fr; }
-  .member-row .row-actions { grid-column: 1 / -1; }
+  .member-row .row-actions, .member-row.member-wide .row-actions { grid-column: 1 / -1; }
   .detail-head { flex-direction: column; }
   .detail-amount { text-align: left; }
 }
