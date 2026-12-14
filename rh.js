@@ -40,6 +40,7 @@ async function loadRH() {
       api.select('hr_events', 'select=*&order=date.desc'),
     ]);
     state.employees = emps; state.hrEvents = evs; state.rhMissing = false;
+    await loadForecast(); // contratações previstas (rh-previsao.js)
   } catch (e) {
     if (/não foi configurado/.test(e.message)) state.rhMissing = true; else throw e;
   }
@@ -239,8 +240,8 @@ function renderRH() {
     return `<div class="card"><div class="empty"><div style="font-size:44px">🧑‍💼</div>
       <p>O módulo de RH ainda não foi ativado no banco de dados.<br>Rode o script <b>supabase-rh.sql</b> no SQL Editor do Supabase.</p></div></div>`;
   }
-  const tabs = [['func', '👷 Funcionários'], ['ocor', '📝 Ocorrências'], ['folha', '💰 Folha'], ['rel', '📊 Relatório']];
-  const body = { func: rhFuncionarios, ocor: rhOcorrencias, folha: rhFolha, rel: rhRelatorio }[rhui.tab]();
+  const tabs = [['func', '👷 Funcionários'], ['ocor', '📝 Ocorrências'], ['folha', '💰 Folha'], ['rel', '📊 Relatório'], ['prev', '📆 Previsão']];
+  const body = { func: rhFuncionarios, ocor: rhOcorrencias, folha: rhFolha, rel: rhRelatorio, prev: rhPrevisao }[rhui.tab]();
   return `<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${rhui.tab === k ? 'active' : ''}" data-rhtab="${k}">${l}</button>`).join('')}</div>${body}`;
 }
 
@@ -392,6 +393,7 @@ function bindRH(v) {
   }));
   $$('[data-payrow]', v).forEach((cb) => cb.addEventListener('change', genBtn));
   bindFolhaReport(v);
+  bindPrevisao(v); // 📆 Previsão da folha (rh-previsao.js)
 }
 
 /** Pagamento feito como conta comum (fora da folha): liga essa conta à folha, para não gerar de novo nem ficar lembrando. */

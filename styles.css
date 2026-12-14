@@ -848,3 +848,7 @@ button.chip { cursor: pointer; }
 .ct-rec .row-actions { justify-content: flex-start; }
 .ct-rec .row-actions .btn { width: auto; flex: 0 0 auto; }
 .o-eds { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+
+/* 📆 Previsão da folha */
+.prv-opts { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 10px; }
+.prv-table tfoot td { font-weight: 700; border-top: 2px solid var(--line, #ddd); }
