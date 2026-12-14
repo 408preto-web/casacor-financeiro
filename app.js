@@ -1,6 +1,6 @@
 'use strict';
 
-const APP_VERSION = 92; // mesma numeração do sw.js (casacor-pagamentos-vNN)
+const APP_VERSION = 93; // mesma numeração do sw.js (casacor-pagamentos-vNN)
 
 /* =========================================================
    CASACOR Ceará — Controle de Pagamentos
@@ -134,6 +134,9 @@ const ui = { view: 'painel', tab: 'pending', filter: { q: '', area: '', who: '',
 const isPayer = () => ['payer', 'admin'].includes(state.me?.role);
 /** Comprador restrito: vê só as contas que ele mesmo lançou (supabase-comprador-restrito.sql). */
 const ownOn = () => !!state.me && 'only_own' in state.me;
+/** "Só visualiza (não lança)": vê as contas, mas não lança, edita, paga nem exclui (Equipe). */
+const viewOnly = () => !!state.me?.view_only && state.me.role !== 'admin';
+const viewOnlyBlock = () => { if (!viewOnly()) return false; toast('Seu acesso é só para ver as contas (não lança nem altera). Fale com a administração.'); return true; };
 const ownOnly = () => ownOn() && state.me?.role === 'member' && !state.me?.see_all; // Comprador vê só o que lança (a não ser que a administração libere "vê todas")
 const isAdmin = () => state.me?.role === 'admin';
 const areaById = (id) => state.areas.find((a) => String(a.id) === String(id)) || { name: 'Sem área', color: '#94a3b8' };
@@ -407,7 +410,7 @@ function setView(v) {
 function render() {
   if (!state.me) return;
   $('#viewTitle').textContent = TITLES[ui.view];
-  $('#fab').hidden = false;
+  $('#fab').hidden = viewOnly(); $('#addBtn').hidden = viewOnly();
   $('#sidebarUser').innerHTML = `<b>${esc(state.me.name)}</b><span>${ROLES[state.me.role]?.label || ''}</span>`;
   const multi = myUnits().length > 1;
   $('#unitName').textContent = unitName(); $('#unitCaret').hidden = !multi; $('#brandBtn').classList.toggle('switchable', multi);
@@ -845,9 +848,9 @@ function renderEquipe() {
   const row = (m) => `<li class="member-row">
       <div class="avatar">${esc((m.name || '?').charAt(0).toUpperCase())}</div>
       <div class="tx-main"><div class="tx-title">${esc(m.name)}${m.user_id === state.me.user_id ? ' <span class="muted">(você)</span>' : ''}</div>
-        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && m.can_obra && !m.see_all ? ' · <span class="badge open">🏗️ obra</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
+        <div class="tx-meta">${esc(m.email)}${m.area ? ' · ' + esc(m.area) : ''}${m.role === 'admin' || m.can_hr ? ' · <span class="badge open">🔒 RH</span>' : ''}${m.role !== 'admin' && m.can_contracts ? ' · <span class="badge open">💼 contratos</span>' : ''}${m.role === 'member' && m.can_obra && !m.see_all ? ' · <span class="badge open">🏗️ obra</span>' : ''}${m.role !== 'admin' && m.view_only ? ' · <span class="badge">👁️ só visualiza</span>' : ''}${m.role === 'member' && ownOn() ? (m.see_all ? ' · <span class="badge open">👀 vê todas as contas</span>' : ' · <span class="badge">🙈 vê só o que lança</span>') : ''}${unitsOn() && state.units.length > 1 ? ` · 📍 ${m.role === 'admin' && !state.unitStrict ? 'todas as franquias' : esc(unitNames(m.units)) || '—'}` : ''}</div>
         ${isAdmin() && unitsOn() && myUnits().length > 1 && m.user_id !== state.me.user_id && (state.unitStrict || m.role !== 'admin') ? `<div class="unit-checks small">${myUnits().map((u) => `<label class="check"><input type="checkbox" data-munit="${m.user_id}" value="${u.code}" ${(m.units || []).includes(u.code) ? 'checked' : ''} ${canManage(m) ? '' : 'disabled'}><span>${esc(u.name)}</span></label>`).join('')}</div>` : ''}</div>
-      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'can_contracts' in m ? `<label class="check hr-toggle"><input type="checkbox" data-ctacc="${m.user_id}" ${m.can_contracts ? 'checked' : ''}><span>Acesso a Contratos</span></label>` : ''}${m.role === 'member' && 'can_obra' in m && !m.see_all ? `<label class="check hr-toggle"><input type="checkbox" data-obacc="${m.user_id}" ${m.can_obra ? 'checked' : ''}><span>Acesso à Obra</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
+      <div class="row-actions">${isAdmin() && canManage(m) ? `${roleSel(m)}${m.role !== 'admin' && 'can_hr' in m ? `<label class="check hr-toggle"><input type="checkbox" data-hr="${m.user_id}" ${m.can_hr ? 'checked' : ''}><span>Acesso ao RH</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'can_contracts' in m ? `<label class="check hr-toggle"><input type="checkbox" data-ctacc="${m.user_id}" ${m.can_contracts ? 'checked' : ''}><span>Acesso a Contratos</span></label>` : ''}${['member', 'payer'].includes(m.role) && 'view_only' in m ? `<label class="check hr-toggle"><input type="checkbox" data-viewonly="${m.user_id}" ${m.view_only ? 'checked' : ''}><span>Só visualiza (não lança)</span></label>` : ''}${m.role === 'member' && 'can_obra' in m && !m.see_all ? `<label class="check hr-toggle"><input type="checkbox" data-obacc="${m.user_id}" ${m.can_obra ? 'checked' : ''}><span>Acesso à Obra</span></label>` : ''}${m.role === 'member' && 'see_all' in m ? `<label class="check hr-toggle"><input type="checkbox" data-seeall="${m.user_id}" ${m.see_all ? 'checked' : ''}><span>Vê todas as contas</span></label>` : ''}<button class="btn small" data-editmember="${m.user_id}">Editar</button>` : `<span class="badge open">${ROLES[m.role].label}</span>`}</div>
     </li>`;
   return `
   ${isAdmin() && pending.length ? `<div class="card attention"><h2>⏳ Aguardando sua aprovação</h2><ul class="tx-list">${pending.map((m) => `<li class="member-row">
@@ -965,6 +968,12 @@ function bindView() {
       try {
         await api.update('members', `user_id=eq.${c.dataset.ctacc}`, { can_contracts: c.checked });
         toast(c.checked ? '💼 Acesso a Contratos liberado' : 'Acesso a Contratos retirado'); await loadAll({ quiet: true }); render();
+      } catch (e) { toast(e.message); render(); }
+    }));
+    $$('[data-viewonly]', v).forEach((c) => c.addEventListener('change', async () => {
+      try {
+        await api.update('members', `user_id=eq.${c.dataset.viewonly}`, { view_only: c.checked });
+        toast(c.checked ? '👁️ Agora só visualiza: vê as contas, mas não lança, edita nem paga' : 'Volta a poder lançar contas'); await loadAll({ quiet: true }); render();
       } catch (e) { toast(e.message); render(); }
     }));
     $$('[data-obacc]', v).forEach((c) => c.addEventListener('change', async () => {
@@ -1094,6 +1103,7 @@ function installmentDue(i, { card, purchase, due, interval }) {
 }
 
 function openBillForm(bill, defaults = {}) {
+  if (viewOnlyBlock()) return;
   const isEdit = !!bill;
   const myArea = state.areas.find((a) => a.name.toLowerCase() === (state.me.area || '').toLowerCase());
   const b = bill || { supplier: '', description: '', area_id: myArea?.id || '', cents: 0, purchase_date: todayISO(), due_date: '', method: 'pix', pix_key: '', boleto_code: '', bank_info: '', card_id: '', notes: '', edition: state.settings.edition, attachments: [], ...defaults };
@@ -1315,8 +1325,9 @@ function openBill(id) {
   const b = state.bills.find((x) => x.id === id);
   if (!b) return;
   const a = areaById(b.area_id); const m = METHODS[b.method];
-  const canEdit = (b.status === 'pending' && (state.me.role !== 'member' || b.created_by === state.me.user_id)) || isPayer(); // comprador só altera o que ele lançou
-  const canDelete = isAdmin() || (b.created_by === state.me.user_id && b.status === 'pending');
+  const vo = viewOnly(); const payer = isPayer() && !vo; // "só visualiza": só olha e baixa os anexos
+  const canEdit = !vo && ((b.status === 'pending' && (state.me.role !== 'member' || b.created_by === state.me.user_id)) || isPayer()); // comprador só altera o que ele lançou
+  const canDelete = !vo && (isAdmin() || (b.created_by === state.me.user_id && b.status === 'pending'));
   const copyRow = (label, value) => value ? `<div class="copy-field"><span>${label}</span><code>${esc(value)}</code><button type="button" class="btn small" data-copyval="${esc(value)}">Copiar</button></div>` : '';
   const group = b.group_id ? state.bills.filter((x) => x.group_id === b.group_id).length : 0;
   openModal(`
@@ -1342,13 +1353,13 @@ function openBill(id) {
     <div class="modal-actions">
       ${canDelete ? `<button class="btn danger" value="delete" formnovalidate>Excluir</button>` : ''}
       ${canDelete && group > 1 ? `<button class="btn danger" value="deleteGroup" formnovalidate>Excluir parcelas futuras</button>` : ''}
-      ${isPayer() && b.status === 'pending' && b.approval === 'requested' ? '<button class="btn danger" value="reject" formnovalidate>❌ Recusar</button><button class="btn primary" value="approve" formnovalidate>✅ Aprovar</button>' : ''}
-      ${isPayer() && b.approval === 'rejected' ? '<button class="btn" value="approve" formnovalidate>Aprovar mesmo assim</button>' : ''}
-      ${isPayer() && b.status === 'pending' && b.approval !== 'requested' ? '<button class="btn" value="cancelBill" formnovalidate>Cancelar conta</button>' : ''}
-      ${isPayer() && b.status !== 'pending' ? '<button class="btn" value="reopen" formnovalidate>Voltar para “a pagar”</button>' : ''}
+      ${payer && b.status === 'pending' && b.approval === 'requested' ? '<button class="btn danger" value="reject" formnovalidate>❌ Recusar</button><button class="btn primary" value="approve" formnovalidate>✅ Aprovar</button>' : ''}
+      ${payer && b.approval === 'rejected' ? '<button class="btn" value="approve" formnovalidate>Aprovar mesmo assim</button>' : ''}
+      ${payer && b.status === 'pending' && b.approval !== 'requested' ? '<button class="btn" value="cancelBill" formnovalidate>Cancelar conta</button>' : ''}
+      ${payer && b.status !== 'pending' ? '<button class="btn" value="reopen" formnovalidate>Voltar para “a pagar”</button>' : ''}
       <span class="spacer"></span>
       ${canEdit ? '<button class="btn" value="edit" formnovalidate>Editar</button>' : ''}
-      ${isPayer() && b.status === 'pending' ? `<button class="btn primary" value="pay">✅ ${b.method === 'cartao' ? 'Pagar fatura' : 'Marcar como pago'}</button>` : ''}
+      ${payer && b.status === 'pending' ? `<button class="btn primary" value="pay">✅ ${b.method === 'cartao' ? 'Pagar fatura' : 'Marcar como pago'}</button>` : ''}
       <button class="btn" value="cancel" formnovalidate>Fechar</button>
     </div>`,
   async (action) => {
@@ -1403,6 +1414,7 @@ function latePrompt(b, preset) {
 }
 
 function openPay(bills, title, preset = {}) {
+  if (viewOnlyBlock()) return;
   const total = sumCents(bills);
   const payers = state.members.filter((m) => ['payer', 'admin'].includes(m.role));
   const one = bills.length === 1 ? bills[0] : null;
@@ -1616,7 +1628,7 @@ function openEditionForm() {
 /* ---------- Atalhos ---------- */
 document.addEventListener('keydown', (e) => {
   if (modal.open || $('#app').hidden || e.target.matches('input, textarea, select') || isGateOnly()) return;
-  if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openBillForm(); }
+  if ((e.key === 'n' || e.key === 'N') && !viewOnly()) { e.preventDefault(); openBillForm(); }
   const map = { 1: 'painel', 2: 'contas', 3: 'cartoes', 4: 'relatorios', 5: 'equipe', 6: 'ajustes' };
   if (map[e.key]) setView(map[e.key]);
 });

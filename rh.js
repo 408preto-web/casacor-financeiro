@@ -517,6 +517,7 @@ async function openImportEmployees() {
 }
 
 async function generatePayroll() {
+  if (viewOnlyBlock()) return;
   const p = rhui.pay; const date = payDateFor(p.type, p.month, p.week);
   const rows = payrollRows(p.type, date).filter((r) => !r.done && $(`[data-payrow="${r.emp.id}"]`)?.checked);
   const area = pessoalArea();

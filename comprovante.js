@@ -168,6 +168,7 @@ function allReceiptCandidates(info) {
 
 /* ---------- Telas ---------- */
 function openReceiptFlow(files) {
+  if (viewOnlyBlock()) return;
   if (!isPayer()) { toast('Só quem paga pode anexar comprovantes de pagamento.'); return; }
   if (files?.length) return analyzeReceipt([...files]);
   openModal(`<h2>📎 Anexar comprovante</h2>
@@ -234,7 +235,7 @@ function pickBillForReceipt(files, info, failed = '', q = '') {
 }
 
 async function attachReceiptTo(c, files, info) {
-  if (!c) return;
+  if (!c || viewOnlyBlock()) return;
   // Conta da outra franquia: troca de franquia antes (o app só altera contas da franquia aberta)
   if (c.unit && typeof unitsOn === 'function' && unitsOn() && c.unit !== state.unit) {
     state.unit = c.unit; applyUnit(); await loadAll({ quiet: true }); render(); toast(`Agora: CASACOR ${unitName()}`);
@@ -281,6 +282,7 @@ async function attachReceiptTo(c, files, info) {
 
 /* ---------- Conta que não estava no sistema: lança já paga, com o comprovante ---------- */
 async function openNewPaidBill(files, info) {
+  if (viewOnlyBlock()) return;
   const units = typeof myUnits === 'function' && unitsOn() ? myUnits() : [];
   let unit = state.unit; let areas = state.areas;
   const amount = info.amounts.find((a) => a.strong)?.cents ?? info.amounts[0]?.cents ?? 0;
