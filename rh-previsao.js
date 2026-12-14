@@ -10,7 +10,9 @@
 
 const prv = { from: '', to: '', open: {} };
 const PRV_KEY = () => `casacor:prev:${state.unit || ''}`;
-const PRV_DEF = { fgts: true, ferias: true, decimo: true, outros: 0 };
+const PRV_DEF = { fgts: true, ferias: true, decimo: true, outros: 0, vaDays: 21 };
+const WEEKS_MONTH = 52 / 12; // média de semanas por mês (≈ 4,33)
+const prvVaDays = (o) => Math.max(0, Math.min(31, Number(o.vaDays ?? 21) || 0));
 function prvOpts() {
   try { return { ...PRV_DEF, ...JSON.parse(localStorage.getItem(PRV_KEY()) || '{}') }; } catch { return { ...PRV_DEF }; }
 }
@@ -39,24 +41,26 @@ function prvEmpMonth(e, ym, o) {
   if (end && end < first) return null;
   const from = e.admission_date > first ? e.admission_date : first;
   const to = end && end < last ? end : last;
-  let sal, ben;
+  let sal, ben, pays = 0;
   if (e.pay_type === 'weekly') {
     const n = weekdayCount(Number(e.pay_weekday ?? 5), from, to);
     sal = empCents(e) * n;
-    ben = Math.round((toCents(e.va_daily || 0) + toCents(e.vt_daily || 0)) * Number(e.work_days_week || 6) * n);
+    // VA/VT: média de dias por mês (ex.: 21), proporcional às semanas pagas no mês
+    ben = Math.round((toCents(e.va_daily || 0) + toCents(e.vt_daily || 0)) * prvVaDays(o) * (n / WEEKS_MONTH));
+    pays = n;
   } else {
     const frac = (dateDiffDays(from, to) + 1) / lastDay(ym); // entrou ou sai no meio do mês: proporcional
     sal = Math.round(empCents(e) * Math.min(1, frac));
-    ben = Math.round((toCents(e.va_daily || 0) + toCents(e.vt_daily || 0)) * 30 * Math.min(1, frac));
+    ben = Math.round((toCents(e.va_daily || 0) + toCents(e.vt_daily || 0)) * prvVaDays(o) * Math.min(1, frac));
   }
   const ch = prvCharges(sal, o);
-  return { sal, ben, ch, total: sal + ben + ch.total };
+  return { sal, ben, ch, pays, total: sal + ben + ch.total };
 }
 function prvHireMonth(h, ym, o) {
   if (!h.start_month || ym < h.start_month || (h.end_month && ym > h.end_month)) return null;
   const q = Math.max(1, Number(h.qty) || 1);
   const sal = toCents(h.salary) * q;
-  const ben = Math.round((toCents(h.va_daily || 0) + toCents(h.vt_daily || 0)) * 30 * q);
+  const ben = Math.round((toCents(h.va_daily || 0) + toCents(h.vt_daily || 0)) * prvVaDays(o) * q);
   const ch = prvCharges(sal, o);
   return { sal, ben, ch, total: sal + ben + ch.total };
 }
@@ -81,7 +85,7 @@ function previsaoData() {
     for (const e of state.employees) {
       const x = prvEmpMonth(e, ym, o); if (!x) continue;
       add(t, x); n++;
-      const p = people.get(e.id) || { e, months: 0, ...zero() }; add(p, x); p.months++; people.set(e.id, p);
+      const p = people.get(e.id) || { e, months: 0, pays: 0, ...zero() }; add(p, x); p.months++; p.pays += x.pays || 0; people.set(e.id, p);
     }
     for (const h of hires) {
       const x = prvHireMonth(h, ym, o); if (!x) continue;
@@ -96,6 +100,8 @@ function previsaoData() {
 }
 
 /* ---------- Tela ---------- */
+const prvSalLabel = (e) => `${money(empCents(e))}${e.pay_type === 'weekly' ? '/semana' : '/mês'}`;
+const prvPeriodLabel = (p) => (p.e.pay_type === 'weekly' ? `${p.pays} pagamento(s) semanais` : `${p.months} ${p.months === 1 ? 'mês' : 'meses'}`);
 function rhPrevisao() {
   const d = previsaoData(); const o = d.o;
   const missing = state.hrForecast === null;
@@ -113,8 +119,9 @@ function rhPrevisao() {
       <label class="check"><input type="checkbox" data-prvopt="ferias" ${o.ferias ? 'checked' : ''}><span>Férias + 1/3 (11,11%)</span></label>
       <label class="check"><input type="checkbox" data-prvopt="decimo" ${o.decimo ? 'checked' : ''}><span>13º salário (8,33%)</span></label>
       <label class="inline">Outros encargos <input type="number" id="prvOutros" min="0" max="100" step="0.5" value="${Number(o.outros) || 0}" style="width:70px"> %</label>
+      <label class="inline">VA/VT: <input type="number" id="prvVaDays" min="0" max="31" step="1" value="${prvVaDays(o)}" style="width:60px"> dias por mês</label>
     </div>
-    <p class="muted small">Encargos sobre o salário. <b>Outros encargos</b>: INSS da empresa e outros, se não forem pelo Simples (pergunte à contabilidade o %).</p>
+    <p class="muted small">Encargos sobre o salário. <b>VA/VT</b>: média de dias trabalhados no mês (semanalistas: proporcional às semanas). <b>Outros encargos</b>: INSS da empresa e outros, se não forem pelo Simples (pergunte à contabilidade o %).</p>
   </div>
 
   <div class="grid cols-4 mt">
@@ -135,8 +142,8 @@ function rhPrevisao() {
 
   <div class="card mt">
     <h3 class="sub-h" style="margin-top:0">👷 Quem está na folha (${d.people.length})</h3>
-    ${d.people.length ? `<table class="pay-table"><thead><tr><th>Funcionário</th><th>Salário</th><th>Meses</th><th>Total no período</th></tr></thead><tbody>
-      ${d.people.map((p) => `<tr><td><b>${esc(p.e.name)}</b><div class="tx-meta">${esc(p.e.job_title || '')}${p.e.pay_type === 'weekly' ? ' · semanal' : ''}${p.e.termination_date ? ` · sai em ${fmtDate(p.e.termination_date)}` : ''}</div></td><td>${money(empCents(p.e))}${p.e.pay_type === 'weekly' ? '/sem' : '/mês'}</td><td>${p.months}</td><td><b>${money(p.total)}</b></td></tr>`).join('')}
+    ${d.people.length ? `<table class="pay-table"><thead><tr><th>Funcionário</th><th>Salário</th><th>No período</th><th>Total no período</th></tr></thead><tbody>
+      ${d.people.map((p) => `<tr><td><b>${esc(p.e.name)}</b><div class="tx-meta">${esc(p.e.job_title || '')}${p.e.pay_type === 'weekly' ? ' · semanal' : ''}${p.e.termination_date ? ` · sai em ${fmtDate(p.e.termination_date)}` : ''}</div></td><td>${prvSalLabel(p.e)}${p.e.pay_type === 'weekly' ? `<div class="tx-meta">≈ ${money(Math.round(empCents(p.e) * WEEKS_MONTH))}/mês</div>` : ''}</td><td>${prvPeriodLabel(p)}</td><td><b>${money(p.total)}</b></td></tr>`).join('')}
     </tbody></table>` : '<div class="empty small">Ninguém ativo na folha nesse período.</div>'}
   </div>
 
@@ -157,6 +164,7 @@ function bindPrevisao(v) {
   $('#prvTo', v).addEventListener('change', (e) => { if (e.target.value) prv.to = e.target.value; render(); });
   $$('[data-prvopt]', v).forEach((c) => c.addEventListener('change', () => setOpt(c.dataset.prvopt, c.checked)));
   $('#prvOutros', v).addEventListener('change', (e) => setOpt('outros', Math.max(0, Math.min(100, Number(e.target.value) || 0))));
+  $('#prvVaDays', v).addEventListener('change', (e) => setOpt('vaDays', Math.max(0, Math.min(31, Math.round(Number(e.target.value) || 0)))));
   $('#prvNewHire', v)?.addEventListener('click', () => openHireForm());
   $$('[data-prvhire]', v).forEach((el) => el.addEventListener('click', () => openHireForm((state.hrForecast || []).find((h) => h.id === el.dataset.prvhire))));
   loadPdfLibs().catch(() => {});
@@ -213,7 +221,7 @@ function previsaoPdfFile(d) {
   doc.setFontSize(11); doc.setTextColor(20); doc.text('Valor para separar em caixa:', M, 34);
   doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.setTextColor(...BR); doc.text(m(d.tot.left), M, 42); doc.setFont('helvetica', 'normal');
   const enc = [d.o.fgts && 'FGTS 8%', d.o.ferias && 'férias + 1/3 (11,11%)', d.o.decimo && '13º (8,33%)', Number(d.o.outros) && `outros ${String(d.o.outros).replace('.', ',')}%`].filter(Boolean).join(', ') || 'nenhum';
-  doc.setFontSize(8.5); doc.setTextColor(80); doc.text(`Encargos incluídos: ${enc}. Previsão — não gera a folha nem contas a pagar.`, M, 48);
+  doc.setFontSize(8.5); doc.setTextColor(80); doc.text(`Encargos incluídos: ${enc}. VA/VT: ${prvVaDays(d.o)} dias por mês. Previsão — não gera a folha nem contas a pagar.`, M, 48);
   const base = { theme: 'plain', margin: { left: M, right: M }, styles: { fontSize: 8.5, cellPadding: 1.7, textColor: 20, lineColor: 225, lineWidth: { bottom: 0.2 } },
     headStyles: { fillColor: [243, 240, 238], fontStyle: 'bold', fontSize: 8 }, footStyles: { fillColor: [250, 248, 246], fontStyle: 'bold' } };
   const num = { halign: 'right' };
@@ -227,8 +235,8 @@ function previsaoPdfFile(d) {
     didParseCell: (c) => { if (c.section !== 'body' && c.column.index >= 1) c.cell.styles.halign = 'right'; } });
   let y = doc.lastAutoTable.finalY + 8;
   doc.autoTable({ ...base, startY: title(`Funcionários (${d.people.length})`, y),
-    head: [['Funcionário', 'Cargo', 'Salário', 'Meses', 'Total no período']],
-    body: d.people.map((p) => [p.e.name, p.e.job_title || '', `${m(empCents(p.e))}${p.e.pay_type === 'weekly' ? '/sem' : '/mês'}`, p.months, m(p.total)]),
+    head: [['Funcionário', 'Cargo', 'Salário', 'No período', 'Total no período']],
+    body: d.people.map((p) => [p.e.name, p.e.job_title || '', `${m(empCents(p.e))}${p.e.pay_type === 'weekly' ? '/semana' : '/mês'}`, prvPeriodLabel(p), m(p.total)]),
     columnStyles: { 2: num, 3: num, 4: { ...num, fontStyle: 'bold' } }, didParseCell: (c) => { if (c.section === 'head' && c.column.index >= 2) c.cell.styles.halign = 'right'; } });
   if (d.hires.length) {
     y = doc.lastAutoTable.finalY + 8;
