@@ -17,6 +17,12 @@ function fatorToDate(f) {
   const a = addDaysISO('1997-10-07', f); const b = f >= 1000 ? addDaysISO('2025-02-22', f - 1000) : a;
   const t = todayISO(); return Math.abs(dateDiffDays(a, t)) <= Math.abs(dateDiffDays(b, t)) ? a : b;
 }
+/** Dígito verificador geral do código de barras do boleto (posição 5, módulo 11). */
+function dv11ok(bc) {
+  const n = bc.slice(0, 4) + bc.slice(5); let sum = 0, w = 2;
+  for (let i = n.length - 1; i >= 0; i--) { sum += Number(n[i]) * w; w = w === 9 ? 2 : w + 1; }
+  const r = 11 - (sum % 11); return (r === 0 || r === 10 || r === 11 ? 1 : r) === Number(bc[4]);
+}
 const fmtLinha = (l) => (l.length === 47 ? `${l.slice(0, 5)}.${l.slice(5, 10)} ${l.slice(10, 15)}.${l.slice(15, 21)} ${l.slice(21, 26)}.${l.slice(26, 32)} ${l[32]} ${l.slice(33)}`
   : l.length === 48 ? `${l.slice(0, 12)} ${l.slice(12, 24)} ${l.slice(24, 36)} ${l.slice(36)}` : l);
 
@@ -28,6 +34,7 @@ function parseBoleto(code) {
     return { kind: 'bancario', linha: d, ok, due: fatorToDate(Number(d.slice(33, 37))), cents: Number(d.slice(37, 47)), bank: d.slice(0, 3) };
   }
   if (d.length === 44 && d[0] !== '8') {
+    if (!dv11ok(d)) return null;
     const linha = (() => { const c1 = d.slice(0, 4) + d.slice(19, 24), c2 = d.slice(24, 34), c3 = d.slice(34, 44); return c1 + mod10(c1) + c2 + mod10(c2) + c3 + mod10(c3) + d[4] + d.slice(5, 19); })();
     return { kind: 'bancario', linha, ok: true, due: fatorToDate(Number(d.slice(5, 9))), cents: Number(d.slice(9, 19)), bank: d.slice(0, 3) };
   }
@@ -111,11 +118,12 @@ function applyBoleto(b, text = '') {
   const radio = $('[name="method"][value="boleto"]', f); if (radio && !radio.checked) { radio.checked = true; radio.dispatchEvent(new Event('change', { bubbles: true })); }
   const code = $('[name="boleto_code"]', f); if (code && b.linha) { code.value = fmtLinha(b.linha); filled.push('código'); }
   if (b.cents > 0) { const a = $('[name="amount"]', f); a.value = centsToInput(b.cents); a.dispatchEvent(new Event('input', { bubbles: true })); filled.push(`valor ${money(b.cents)}`); }
+  if (!b.due && text) { const g = parsePixGuide(text); if (g.dueLabeled) b = { ...b, due: g.due }; } // conta de consumo (luz, água): o vencimento está no texto
   if (b.due) {
     const c = $('[name="term"][value="custom"]', f); if (c) c.checked = true;
     const due = $('[name="due_date"]', f); if (due) { due.value = b.due; due.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`vencimento ${fmtDate(b.due)}`); }
   }
-  const sup = $('[name="supplier"]', f); const payee = text ? extractPayee(text) : '';
+  const sup = $('[name="supplier"]', f); const payee = text ? guessSupplier(text) || extractPayee(text) : '';
   if (sup && !sup.value && payee) { sup.value = payee; sup.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`beneficiário ${payee}`); }
   return filled;
 }
@@ -282,10 +290,16 @@ function bindBoletoScan() {
   const btn = $('#bolScan', modalForm); if (!btn) return;
   const hint = $('#bolHint', modalForm);
   btn.addEventListener('click', () => $('#bolFile', modalForm).click());
-  $('#bolFile', modalForm).addEventListener('change', async (e) => {
-    const file = e.target.files[0]; if (!file) return;
+  $('#bolFile', modalForm).addEventListener('change', (e) => { const file = e.target.files[0]; e.target.value = ''; if (file) scanBillFile(file); });
+  // código colado ou digitado
+  bindBoletoCode(hint);
+}
+
+/** Lê o boleto/guia/nota do arquivo e preenche o formulário de conta aberto (botão "Ler boleto" ou documento compartilhado). */
+async function scanBillFile(file, opts = {}) {
+  const btn = $('#bolScan', modalForm); const hint = $('#bolHint', modalForm); if (!btn || !hint) return;
     btn.disabled = true; btn.textContent = '⏳ Lendo…'; window.__scanErr = '';
-    let kind = 'boleto';
+    let kind = 'boleto'; let lastText = opts.text || '';
     try {
       const qrP = readQrPix(file).catch(() => null); // QR Code Pix (guia FGTS etc.), em paralelo
       // QR Code da nota fiscal (se houver): não é de pagamento; a chave vai para as observações
@@ -294,6 +308,7 @@ function bindBoletoScan() {
         return nf; };
       const nfTxt = (nf) => (nf ? ` · 🧾 também achei o <b>QR Code da nota fiscal</b> (não é de pagamento${nf.cnpj ? ` — CNPJ ${fmtCnpj(nf.cnpj)}` : ''})` : '');
       let { info, text } = await readBoletoFile(file);
+      if (text) lastText = text;
       if (!info && /^image\//.test(file.type) && !parsePixGuide(text).dueLabeled && !findBoletoInText(text)) {
         // iPad/celular de lado: gira a foto e lê de novo (boleto ou guia)
         hint.textContent = '⏳ A foto parece deitada — girando para ler…';
@@ -301,7 +316,8 @@ function bindBoletoScan() {
         if (rt && rt !== text) { text = rt; info = findBoletoInText(rt); }
       }
       if (info) {
-        const filled = applyBoleto(info, text);
+        const printed = printedBill(text, info); if (printed.note) info = { ...info, ...printed.fix };
+        const filled = applyBoleto(info, text); if (printed.note) filled.push(printed.note);
         // quem recebe: se não saiu no texto, usa o nome do QR Code Pix impresso no boleto (boleto híbrido)
         const sup = $('[name="supplier"]', modalForm);
         if (sup && !sup.value) { const q = await qrP; if (q?.name) { sup.value = q.name; sup.dispatchEvent(new Event('change', { bubbles: true })); filled.push(`beneficiário ${q.name}`); } }
@@ -333,9 +349,12 @@ function bindBoletoScan() {
       }
       hint.innerHTML = '⚠️ Não achei código de boleto nem QR Code Pix. Tente uma foto mais nítida, o PDF, ou cole o código.' + (window.__scanErr ? `<br><small class="muted">Detalhe técnico (me mande um print): ${esc(window.__scanErr)} · versão ${APP_VERSION}</small>` : `<br><small class="muted">versão ${APP_VERSION}</small>`);
     } catch (err) { hint.textContent = '⚠️ ' + err.message; }
-    finally { modalForm._addPending?.(file, kind); btn.disabled = false; btn.textContent = '📷 Ler boleto ou Pix (foto ou PDF)'; e.target.value = ''; }
-  });
-  // código colado ou digitado
+    finally {
+      fillFromText(lastText, hint);
+      modalForm._addPending?.(file, kind); btn.disabled = false; btn.textContent = '📷 Ler boleto ou Pix (foto ou PDF)';
+    }
+}
+function bindBoletoCode(hint) {
   const code = $('[name="boleto_code"]', modalForm);
   code?.addEventListener('change', () => {
     const info = parseBoleto(code.value); if (!info) return;
@@ -344,4 +363,50 @@ function bindBoletoScan() {
     const filled = applyBoleto(info);
     hint.innerHTML = `✅ Código reconhecido: ${filled.map(esc).join(' · ')}${info.ok ? '' : ' — confira os números'}.`;
   });
+}
+
+/* ---------- Fornecedor e descrição pelo texto (fatura de luz, água, telefone…) ---------- */
+const KNOWN_PAYEES = [[/\benel\b/, 'Enel'], [/\bcagece\b/, 'Cagece'], [/\bagespisa\b/, 'Agespisa'], [/aguas de teresina/, 'Águas de Teresina'], [/\bequatorial\b/, 'Equatorial Energia'],
+  [/\bclaro\b/, 'Claro'], [/\bvivo\b|telefonica/, 'Vivo'], [/\btim\s?s\.?a\b|\btim\b celular/, 'TIM'], [/\boi\s?s\.?a\b|\boi fibra\b/, 'Oi'], [/\bbrisanet\b/, 'Brisanet'], [/\bcegas\b/, 'Cegás']];
+/** Quem recebe, pelo texto: empresa conhecida (Enel, Cagece…) ou um fornecedor já usado no sistema cujo nome aparece no documento. */
+function guessSupplier(text) {
+  const t = normR(text);
+  for (const [re, name] of KNOWN_PAYEES) if (re.test(t)) return name;
+  const seen = {};
+  for (const b of state.bills) {
+    const words = normR(b.supplier).split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !STOP.has(w));
+    if (words.length && words.slice(0, 2).every((w) => new RegExp(`\\b${w}\\b`).test(t))) seen[b.supplier] = (seen[b.supplier] || 0) + 1;
+  }
+  return Object.entries(seen).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+}
+/** Completa o que o boleto não traz: fornecedor, descrição da fatura (mês de referência), nº da nota. */
+function fillFromText(text, hint) {
+  if (!text || !modalForm) return;
+  const t = normR(text).replace(/\s+/g, ' '); const f = modalForm;
+  const sup = $('[name="supplier"]', f);
+  if (sup && !sup.value) { const g = guessSupplier(text) || extractPayee(text); if (g) { sup.value = g; sup.dispatchEvent(new Event('change', { bubbles: true })); if (hint) hint.innerHTML += ` · fornecedor <b>${esc(g)}</b>`; } }
+  const desc = $('[name="description"]', f);
+  if (desc && !desc.value) {
+    const ref = t.match(/(?:mes|m[eê]s)?\s*(?:de\s+)?refer[eê]ncia\s*:?\s*(\d{2}\/\d{4}|(?:jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)[a-z]*\.?\s*\/?\s*(?:de\s+)?\d{4})/);
+    const nf = t.match(/(?:nota fiscal|nf-?e?|danfe)[^0-9]{0,25}(?:n[ºo°.]?\s*)?(\d{3,9})/);
+    const kind = /energia|kwh|enel|equatorial/.test(t) ? 'Energia' : /agua|esgoto|cagece|agespisa/.test(t) ? 'Água' : /telefon|internet|fibra|banda larga/.test(t) ? 'Telefone/internet' : '';
+    const parts = [kind && `Conta de ${kind.toLowerCase()}`, ref && `ref. ${ref[1].replace(/\s+/g, ' ')}`, !kind && nf && `NF ${nf[1]}`].filter(Boolean);
+    if (parts.length) desc.value = parts.join(' · ');
+  }
+}
+
+/** Boleto reemitido (ex.: com multa): o código traz a data/valor antigos e o papel mostra os novos. Usa o que está impresso. */
+function printedBill(text, info) {
+  if (!text || info.kind !== 'bancario') return {};
+  const t = normR(text).replace(/\s+/g, ' '); const br = (iso) => iso.split('-').reverse().join('/');
+  const count = (s) => (s ? t.split(s).length - 1 : 0);
+  const fix = {}; const notes = [];
+  const g = parsePixGuide(text);
+  if (info.due && g.dueLabeled && g.due !== info.due && count(br(g.due)) >= 2 && !count(br(info.due))) { fix.due = g.due; notes.push(`no código o vencimento era ${fmtDate(info.due)}`); }
+  const r = parseReceipt(text); const rep = {};
+  for (const m of t.matchAll(/r\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})/g)) { const c = parseMoney(m[1]); rep[c] = (rep[c] || 0) + 1; }
+  const twice = Object.entries(rep).filter(([, n]) => n >= 2).map(([c]) => Number(c)).sort((a, b) => b - a)[0];
+  const val = r.origCents || twice;
+  if (info.cents && val && val !== info.cents && !t.includes(centsToInput(info.cents))) { fix.cents = val; notes.push(`no código o valor era ${money(info.cents)}`); }
+  return notes.length ? { fix, note: `usei o que está impresso no boleto (${notes.join(', ')})` } : {};
 }

@@ -80,7 +80,7 @@ function parseReceipt(text) {
 function extractPayee(text) {
   const raw = String(text || '').replace(/\r/g, '');
   const stop = /^(cpf|cnpj|chave|institui|banco|ag[eê]ncia|conta|valor|data|tipo|id|autentica|c[oó]digo|documento|\*|r\$)/i;
-  const clean = (s) => s.replace(/^(nome|raz[aã]o social)\s*:?\s*/i, '').replace(/\s+(cpf|cnpj|chave|institui[cç][aã]o|banco)\b.*$/i, '').replace(/[•*]+/g, '').trim();
+  const clean = (s) => s.replace(/\s{2,}\d[\d./\s-]*.*$/, '').replace(/\s+\d{2}\.\d{3}\.\d{3}\/.*$/, '').replace(/^(nome|raz[aã]o social)\s*:?\s*/i, '').replace(/\s+(cpf|cnpj|chave|institui[cç][aã]o|banco)\b.*$/i, '').replace(/[•*]+/g, '').trim();
   const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
   const head = /^(destino|para|favorecido|recebedor|benefici[aá]rio|quem recebeu|dados do recebedor|pago a|transferido para|enviado para)\b/i;
   for (let i = 0; i < lines.length; i++) {
@@ -169,8 +169,8 @@ function allReceiptCandidates(info) {
 /* ---------- Telas ---------- */
 function openReceiptFlow(files) {
   if (viewOnlyBlock()) return;
-  if (!isPayer()) { toast('Só quem paga pode anexar comprovantes de pagamento.'); return; }
   if (files?.length) return analyzeReceipt([...files]);
+  if (!isPayer()) { toast('Só quem paga pode anexar comprovantes de pagamento.'); return; }
   openModal(`<h2>📎 Anexar comprovante</h2>
     <p class="muted" style="margin-top:-6px">Escolha a foto, o print ou o PDF do comprovante. O sistema lê o valor, a data e o nome, e mostra as contas que combinam.</p>
     <label class="btn primary big rc-pick">📄 Escolher comprovante<input type="file" id="rcFile" accept="image/*,application/pdf" hidden></label>
@@ -180,9 +180,9 @@ function openReceiptFlow(files) {
 
 async function analyzeReceipt(files) {
   const file = files[0];
-  const show = (pct) => openModal(`<h2>📎 Lendo o comprovante…</h2>
+  const show = (pct) => openModal(`<h2>📄 Lendo o documento…</h2>
     <p class="muted">${esc(file.name)}</p><div class="rc-loading"><div class="rc-bar" style="width:${pct || 8}%"></div></div>
-    <p class="muted small">Procurando valor, data e nome de quem recebeu.</p>
+    <p class="muted small">Vendo se é conta a pagar ou comprovante, e procurando valor, data e nome.</p>
     <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button></div>`, () => {});
   show(5);
   let info = { text: '', digits: '', amounts: [], dates: [] }; let failed = '';
@@ -197,7 +197,83 @@ async function analyzeReceipt(files) {
   } catch (e) { failed = e.message; }
   info.others = await otherUnitReceiptBills();
   if (!modal.open || !$('.rc-loading', modalForm)) return; // cancelou
-  pickBillForReceipt(files, info, failed);
+  const kind = failed ? 'unknown' : docKind(info.raw);
+  if (kind === 'receipt' && isPayer()) return pickBillForReceipt(files, info, failed);
+  await askDocKind(files, info, failed, kind);
+}
+
+/* ---------- Comprovante (já pago) ou conta a pagar (fatura, boleto, nota)? ---------- */
+const RECEIPT_RE = /comprovante|pagamento (?:efetuado|realizado|agendado|confirmado)|transferencia (?:efetuada|realizada|enviada)|pix (?:enviado|realizado|efetuado)|autenticacao (?:mecanica|bancaria|eletronica)?|valor pago|total pago|data do pagamento|pago em \d|id da transacao|\be2e\b|endtoend|codigo da transacao|recibo de pagamento/g;
+const BILL_RE = /vencimento|pague ate|pagar ate|data limite|fatura|nota fiscal|danfe|nf-?e\b|linha digitavel|nosso numero|ficha de compensacao|beneficiario|sacado|consumo|kwh|leitura atual|conta de (?:energia|agua|luz)|boleto|duplicata|orcamento|valor a pagar|total a pagar/g;
+/** 'receipt' (comprovante: já pago), 'bill' (conta a pagar) ou 'unknown'. */
+function docKind(raw) {
+  const t = normR(raw).replace(/\s+/g, ' ');
+  const r = (t.match(RECEIPT_RE) || []).length; const b = (t.match(BILL_RE) || []).length + (typeof findBoletoInText === 'function' && findBoletoInText(raw) ? 2 : 0);
+  if (r >= 2 && r >= b / 2) return 'receipt';
+  if (b >= 2 && r === 0) return 'bill';
+  if (b >= 4 && r <= 1) return 'bill';
+  if (r >= 1 && b <= 1) return 'receipt';
+  return 'unknown';
+}
+/** Franquia pelo pagador do documento (CNPJ ou nome da empresa de cada CASACOR). */
+const UNIT_PAYERS = [['ce', /05\.?528\.?895|mandacaru/], ['pi', /51\.?773\.?981|carnauba/]];
+function docUnit(raw) {
+  const t = normR(raw); const hits = UNIT_PAYERS.filter(([, re]) => re.test(t)).map(([u]) => u);
+  const mine = typeof myUnits === 'function' ? myUnits().map((u) => u.code) : [];
+  return hits.length === 1 && mine.includes(hits[0]) ? hits[0] : '';
+}
+async function askDocKind(files, info, failed, kind) {
+  if (info.bol === undefined) { // código de barras lido da imagem do PDF (o texto pode ter outros números parecidos)
+    info.bol = null;
+    try { if (typeof readBarcodeZX === 'function') info.bol = await readBarcodeZX(files[0]); } catch { /* usa o texto */ }
+    if (!info.bol && typeof findBoletoInText === 'function') info.bol = findBoletoInText(info.raw);
+    if (info.bol && typeof printedBill === 'function') { const pr = printedBill(info.raw, info.bol); if (pr.fix) info.bol = { ...info.bol, ...pr.fix }; }
+  }
+  const bol = info.bol;
+  const g = typeof parsePixGuide === 'function' ? parsePixGuide(info.raw) : {};
+  const cents = bol?.cents || g.cents || info.amounts.find((a) => a.strong)?.cents || info.amounts[0]?.cents || 0;
+  const due = bol?.due || (g.dueLabeled ? g.due : '');
+  const who = (typeof guessSupplier === 'function' && guessSupplier(info.raw)) || info.payee || '';
+  const unit = unitsOn() ? docUnit(info.raw) : '';
+  const away = unit && unit !== state.unit;
+  const dup = who && cents && !away ? similarPending(who, cents, due || '') : null;
+  const payer = isPayer();
+  openModal(`<h2>📄 ${kind === 'bill' ? 'Conta a pagar' : 'O que é este documento?'}</h2>
+    <p class="muted" style="margin-top:-6px">${esc(files[0].name)}</p>
+    <div class="rc-found">${failed ? `⚠️ ${esc(failed)}.` : cents || who || due ? `Li no documento: ${[who && `<b>${esc(who)}</b>`, cents && `<b>${money(cents)}</b>`, due && `vence ${fmtDate(due)}`].filter(Boolean).join(' · ')}` : 'Não consegui ler valor nem nome — você preenche no formulário.'}</div>
+    ${away ? `<p class="small">📍 Este documento é da <b>CASACOR ${esc(unitName(unit))}</b> — o lançamento vai para lá.</p>` : ''}
+    ${kind === 'bill' ? '<p class="small">Parece uma <b>conta para pagar</b> (fatura, boleto ou nota), não um comprovante de pagamento.</p>' : '<p class="small">É uma conta para pagar ou o comprovante de algo que já foi pago?</p>'}
+    ${dup ? `<div class="rc-diff"><span>⚠️ Já existe uma conta parecida a pagar: <b>${esc(dup.supplier)}</b> · ${money(dup.cents)} · vence ${fmtDate(dup.due_date)}.</span>
+      <button type="button" class="btn small" id="dkDup">📎 Anexar este PDF nela (sem lançar outra)</button></div>` : ''}
+    <div class="dk-pick">
+      <button type="button" class="btn ${kind !== 'receipt' ? 'primary' : ''} big" id="dkBill">📅 Lançar como conta a pagar</button>
+      ${payer ? `<button type="button" class="btn ${kind === 'receipt' ? 'primary' : ''} big" id="dkPaid">✅ Já foi paga — é comprovante</button>` : ''}
+    </div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button></div>`,
+  () => false, () => {
+    $('#dkPaid')?.addEventListener('click', () => pickBillForReceipt(files, { ...info, back: () => askDocKind(files, info, failed, kind) }, failed));
+    $('#dkBill').addEventListener('click', async () => {
+      if (away) { state.unit = unit; applyUnit(); await loadAll({ quiet: true }); render(); toast(`Agora: CASACOR ${unitName()}`); }
+      openBillFromDoc(files, info);
+    });
+    $('#dkDup')?.addEventListener('click', () => attachDocTo(dup, files));
+  });
+}
+/** Abre "Lançar conta" e preenche com o documento (boleto, fatura, nota); o arquivo fica anexado. */
+function openBillFromDoc(files, info) {
+  openBillForm(null);
+  if (!$('#bolScan', modalForm)) return;
+  scanBillFile(files[0], { text: info.raw });
+  files.slice(1).forEach((f) => modalForm._addPending?.(f, 'outro'));
+}
+/** Anexa o documento (boleto/nota) numa conta a pagar que já existe. */
+async function attachDocTo(b, files) {
+  try {
+    const atts = await uploadFiles(files, b.group_id || b.id, 'boleto');
+    const rows = await api.update('bills', `id=eq.${b.id}`, { attachments: [...(b.attachments || []), ...atts] });
+    if (!rows?.length) throw new Error('Não foi possível anexar (permissão).');
+    modal.close(); toast(`Anexado na conta ${b.supplier} ✅`); await loadAll({ quiet: true }); render();
+  } catch (e) { toast(e.message); }
 }
 
 function pickBillForReceipt(files, info, failed = '', q = '') {
