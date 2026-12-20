@@ -5,6 +5,7 @@
 //   nome: avisos → cole este arquivo → Deploy.
 //   Depois, em Details/Settings da função, DESLIGUE "Enforce JWT verification" (Verify JWT).
 // Também avisa a obra: etapas atrasadas e ambientes parados (Portaria sem ninguém há 3+ dias).
+// E as entregas dos contratos: contrato novo com entregas (?novas=1, chamado pelo app) e, às 8h, as atrasadas/próximas.
 // Ela é chamada: todo dia às 8h pelo agendamento (supabase-avisos.sql), pelo app para
 // preparar as chaves (?setup=1) e para o aviso de teste (?test=1).
 // =====================================================================
@@ -62,8 +63,23 @@ function obraNotice(u: string, ob: any, today: string): string {
   return parts.length ? `🏗️ Obra${ed ? ' ' + ed : ''}: ${parts.join(' · ')}` : '';
 }
 
+/** Entregas aos clientes (contratos): atrasadas e que vencem em 3 dias — para o responsável e para quem tem Acesso às Entregas. */
+function delivNotice(m: any, u: string, dv: any, today: string): string {
+  if (!dv) return '';
+  const staff = m.can_deliveries && ['member', 'payer'].includes(m.role);
+  const lim = ymd(new Date(Date.parse(today + 'T12:00:00Z') + 3 * 864e5));
+  const name = (id: any) => { const c = (dv.contracts || []).find((x: any) => x.id === id); return c ? c.brand || c.client : ''; };
+  const mine = (dv.items || []).filter((d: any) => (d.unit || 'ce') === u && d.status === 'todo' && d.due_date
+    && (d.owner_id === m.user_id || (staff && d.party !== 'cliente'))
+    && (dv.contracts || []).some((c: any) => c.id === d.contract_id && c.status !== 'cancelled'));
+  const late = mine.filter((d: any) => d.due_date < today), soon = mine.filter((d: any) => d.due_date >= today && d.due_date <= lim);
+  if (!late.length && !soon.length) return '';
+  const ex = [...late, ...soon].slice(0, 3).map((d: any) => `${d.title} (${name(d.contract_id)})`).join('; ');
+  return `📋 Entregas: ${late.length ? `${late.length} atrasada(s)` : ''}${late.length && soon.length ? ' · ' : ''}${soon.length ? `${soon.length} vence(m) em 3 dias` : ''} — ${ex}`;
+}
+
 /** Mensagens do dia para uma pessoa (pela função e pelas franquias dela). */
-function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string, ob: any = null) {
+function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string, ob: any = null, dv: any = null) {
   const out: string[] = [];
   const myUnits: string[] = Array.isArray(m.units) && m.units.length ? m.units : ['ce'];
   const uname = (c: string) => units.find((u) => u.code === c)?.name || c;
@@ -85,6 +101,7 @@ function noticesFor(m: any, bills: any[], units: any[], employees: any[], today:
     if (['payer', 'admin'].includes(m.role) || (m.role === 'member' && (m.see_all || m.only_own === undefined || m.can_obra))) {
       const o = obraNotice(u, ob, today); if (o) out.push(`${tag}${o}`);
     }
+    const dn = delivNotice(m, u, dv, today); if (dn) out.push(`${tag}${dn}`);
     const hr = m.role === 'admin' || m.can_hr;
     const day = Number(today.slice(8)); const ym = today.slice(0, 7);
     if (hr && [13, 14, 28, 29].includes(day)) {
@@ -119,6 +136,35 @@ Deno.serve(async (req) => {
     return json({ ok: true, sent: n });
   }
 
+  // Contrato novo com entregas: avisa o responsável (o app chama logo depois de cadastrar)
+  if (url.searchParams.has('novas')) {
+    const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+    const { data: u } = await db.auth.getUser(token);
+    if (!u?.user) return json({ error: 'faça login' }, 401);
+    const { data: me } = await db.from('members').select('role,units').eq('user_id', u.user.id).single();
+    if (!me || ['pending', 'blocked', 'gate'].includes(me.role)) return json({ error: 'sem acesso' }, 403);
+    const { data: items } = await db.from('deliverables').select('id,unit,contract_id,owner_id,title,due_date').eq('notified', false);
+    const myU: string[] = Array.isArray(me.units) && me.units.length ? me.units : ['ce'];
+    const list = (items || []).filter((d: any) => me.role === 'admin' || myU.includes(d.unit || 'ce'));
+    if (!list.length) return json({ ok: true, sent: 0 });
+    const { data: cs } = await db.from('contracts').select('id,client,brand').in('id', [...new Set(list.map((d: any) => d.contract_id))]);
+    const { data: staff } = await db.from('members').select('user_id,role,units,can_deliveries').eq('can_deliveries', true);
+    const groups = new Map<string, any[]>(); // pessoa → entregas
+    for (const d of list) {
+      const to = d.owner_id ? [d.owner_id] : (staff || []).filter((s: any) => ['member', 'payer'].includes(s.role) && (s.units || ['ce']).includes(d.unit || 'ce')).map((s: any) => s.user_id);
+      for (const t of to) groups.set(t, [...(groups.get(t) || []), d]);
+    }
+    let n = 0;
+    for (const [uid, ds] of groups) {
+      const { data: subs } = await db.from('push_subs').select('*').eq('user_id', uid);
+      const byC = new Map<string, number>(); ds.forEach((d: any) => byC.set(d.contract_id, (byC.get(d.contract_id) || 0) + 1));
+      const body = [...byC].map(([cid, k]) => { const c = (cs || []).find((x: any) => x.id === cid); return `${c?.brand || c?.client || 'Contrato'}: ${k} entrega(s) para fazer`; }).join('\n');
+      for (const s of subs || []) if (await send(cfg, s, { title: '📋 Novo contrato — entregas para você', body, url: './' })) n++;
+    }
+    await db.from('deliverables').update({ notified: true }).in('id', list.map((d: any) => d.id));
+    return json({ ok: true, sent: n });
+  }
+
   // Envio diário (agendamento)
   if (req.headers.get('x-cron-secret') !== cfg.cron_secret) return json({ error: 'não autorizado' }, 401);
   const today = ymd(new Date());
@@ -137,10 +183,19 @@ Deno.serve(async (req) => {
     ]);
     if (!e1.error && !s1.error) ob = { envs: e1.data, stages: s1.data, gate: g1.error ? [] : g1.data };
   } catch { ob = null; }
+  // Entregas dos contratos (se a parte de entregas estiver ativa)
+  let dv: any = null;
+  try {
+    const [d1, c1] = await Promise.all([
+      db.from('deliverables').select('unit,contract_id,owner_id,party,title,due_date,status').eq('status', 'todo'),
+      db.from('contracts').select('id,client,brand,status'),
+    ]);
+    if (!d1.error && !c1.error) dv = { items: d1.data, contracts: c1.data };
+  } catch { dv = null; }
   let sent = 0;
   for (const m of members || []) {
     const mySubs = (subs || []).filter((s: any) => s.user_id === m.user_id); if (!mySubs.length) continue;
-    const lines = noticesFor(m, bills || [], units || [], employees || [], today, ob); if (!lines.length) continue;
+    const lines = noticesFor(m, bills || [], units || [], employees || [], today, ob, dv); if (!lines.length) continue;
     for (const s of mySubs) if (await send(cfg, s, { title: 'CASACOR — avisos de hoje', body: lines.join('\n'), url: './' })) sent++;
   }
   return json({ ok: true, sent });

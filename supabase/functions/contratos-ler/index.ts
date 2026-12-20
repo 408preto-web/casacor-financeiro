@@ -25,7 +25,7 @@ const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: 
 const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } });
 
 // O que a leitura devolve (sempre neste formato)
-const Item = z.object({ o_que: z.string(), setor: z.string(), prazo: z.string().nullable() });
+const Item = z.object({ o_que: z.string(), setor: z.string(), prazo: z.string().nullable(), quantidade: z.number().nullable() });
 const Contrato = z.object({
   resumo: z.string(),
   franquia: z.string(),
@@ -82,8 +82,8 @@ Preencha os campos assim:
 - data_assinatura e todas as datas no formato AAAA-MM-DD; null quando o contrato não disser.
 - assinado_pelas_duas_partes: true só se houver assinatura visível das duas partes.
 - parcelas: cada pagamento com valor e vencimento. "À vista" sem data → uma parcela com vencimento igual à data de assinatura (e cite isso nos pontos de atenção); se também não houver data de assinatura, vencimento null.
-- entregas_casacor: TUDO que a CASACOR se obriga a entregar/oferecer ao cliente (benefícios, espaço, divulgação, uso de selo/marca, convites, mídia…), um item por benefício, com o setor mais provável (Comercial, Marketing, Obra, Administrativo, Financeiro, Eventos, Produção) e o prazo se houver.
-- obrigacoes_cliente: TUDO que o cliente tem que fazer/entregar (pagar cada parcela, enviar logo/material, entregar produtos, montar/desmontar, seguir regras), com prazo e o setor da CASACOR que acompanha.
+- entregas_casacor: TUDO que a CASACOR se obriga a entregar/oferecer ao cliente (benefícios, espaço, divulgação, uso de selo/marca, convites, mídia…), um item por benefício, escrito de forma clara para quem vai entregar (ex.: "10 convites para o coquetel de inauguração", "3 posts no Instagram da CASACOR"), com o setor mais provável (Comercial, Marketing, Obra, Administrativo, Financeiro, Eventos, Produção), o prazo se houver (se o contrato só disser "até a inauguração/abertura", use a data da inauguração se ela estiver no contrato) e a quantidade quando for contável (convites, posts, ingressos, m²…; null quando não for).
+- obrigacoes_cliente: TUDO que o cliente tem que fazer/entregar (pagar cada parcela, enviar logo/material, entregar produtos, montar/desmontar, seguir regras), com prazo e o setor da CASACOR que acompanha (quantidade null, ou o número quando for contável).
 - pontos_de_atencao: problemas e riscos, em frases curtas: falta de assinatura, datas estranhas, valores que não batem, ausência de multa/juros, cláusulas desfavoráveis, erros de digitação em nomes, campos em branco, páginas ilegíveis ou faltando.
 - observacoes: outras informações úteis (tema, período e local do evento, cláusulas de cancelamento, multas).
 Nunca invente: se algo não está no contrato, deixe "" ou null e, se for importante, cite em pontos_de_atencao.`;

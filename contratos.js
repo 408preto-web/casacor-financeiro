@@ -15,12 +15,16 @@ const CT_SECTORS = ['Comercial', 'Marketing', 'Obra', 'Administrativo', 'Finance
 const cui = { tab: 'receber', edition: '' };
 
 const canContracts = () => !!state.me && (state.me.role === 'admin' || (state.me.can_contracts && ['member', 'payer'].includes(state.me.role)));
+/** "Acesso às Entregas" (Equipe): vê e atualiza todas as entregas da franquia, sem valores. */
+const canDeliveries = () => !!state.me && (canContracts() || (state.me.can_deliveries && ['member', 'payer'].includes(state.me.role)));
 const contractsOn = () => Array.isArray(state.contracts);
 const ctById = (id) => (state.contracts || []).find((c) => c.id === id);
 const ctName = (c) => (c ? c.brand || c.client : '—');
 const rcCents = (r) => (r.status === 'received' && r.received_amount != null ? toCents(r.received_amount) : toCents(r.amount));
 const isClientOb = (d) => d.party === 'cliente';
-const myDeliverables = () => (state.deliverables || []).filter((d) => d.owner_id === state.me?.user_id);
+const myDeliverables = () => (state.deliverables || []).filter((d) => d.owner_id === state.me?.user_id || (state.me?.can_deliveries && !canContracts() && !isClientOb(d)));
+const delQty = (d) => (d.qty > 1 ? ` <span class="badge ${d.status === 'done' ? 'paid' : d.qty_done ? 'open' : ''}">${d.status === 'done' ? d.qty : d.qty_done || 0}/${d.qty}</span>` : '');
+const delPartial = (d) => d.status === 'todo' && d.qty_done > 0;
 const ctSectors = () => [...new Set([...CT_SECTORS, ...(state.deliverables || []).map((d) => d.sector).filter(Boolean)])];
 
 async function loadContracts() {
@@ -28,7 +32,9 @@ async function loadContracts() {
   if (!state.me || ['pending', 'blocked', 'gate'].includes(state.me.role)) return;
   try {
     const [cs, rs, ds] = await Promise.all([
-      api.select('contracts', 'select=*&order=created_at.desc'),
+      // Sem Acesso a Contratos: só o nome do cliente (sem valores), pela lista "contract_names"
+      canContracts() ? api.select('contracts', 'select=*&order=created_at.desc')
+        : api.select('contract_names', 'select=*').catch(() => api.select('contracts', 'select=id,unit,edition,kind,client,brand,status')),
       canContracts() ? api.select('receivables', 'select=*&order=due_date') : Promise.resolve([]),
       api.select('deliverables', 'select=*&order=due_date.nullslast'),
     ]);
@@ -85,7 +91,8 @@ function contractsPainelAlert() {
   const mine = myDeliverables().filter((d) => d.status === 'todo');
   if (mine.length) {
     const late = mine.filter((d) => d.due_date && d.due_date < todayISO());
-    out.push(`<div class="alerts"><div class="alert ${late.length ? 'danger' : 'info'}"><span class="alert-icon">✅</span><div class="alert-text"><b>Suas entregas de contratos:</b> ${mine.length} a fazer${late.length ? ` · <b>${late.length} atrasada(s)</b>` : ''}</div><button class="btn small" data-goview="contratos" data-gotab="entregas">Ver</button></div></div>`);
+    const soon = mine.filter((d) => d.due_date && d.due_date >= todayISO() && d.due_date <= addDaysISO(todayISO(), 7));
+    out.push(`<div class="alerts"><div class="alert ${late.length ? 'danger' : 'info'}"><span class="alert-icon">📋</span><div class="alert-text"><b>Entregas aos clientes:</b> ${mine.length} a fazer${late.length ? ` · <b>${late.length} atrasada(s)</b>` : ''}${soon.length ? ` · ${soon.length} vence(m) em 7 dias` : ''}<span class="muted"> ${[...late, ...soon].slice(0, 3).map((d) => esc(d.title) + ' (' + esc(ctName(ctById(d.contract_id))) + ')').join(', ')}</span></div><button class="btn small" data-goview="contratos" data-gotab="entregas">Ver</button></div></div>`);
   }
   return out.join('');
 }
@@ -96,8 +103,9 @@ function renderContratos() {
   if (!contractsOn()) return `<div class="card"><div class="empty"><div style="font-size:44px">💼</div><p>Contratos e recebíveis ainda não foram ativados no banco de dados.<br>Rode o script <b>supabase-contratos.sql</b> no SQL Editor do Supabase.</p></div></div>`;
   if (!canContracts()) cui.tab = 'entregas';
   const nCob = lateRecs().length + soonRecs(7).length;
-  const tabs = canContracts() ? [['receber', '💰 A receber'], ['cobranca', `📲 Cobrança${nCob ? ` (${nCob})` : ''}`], ['contratos', '📄 Contratos'], ['entregas', '✅ Entregas']] : [['entregas', '✅ Minhas entregas']];
+  const tabs = canContracts() ? [['receber', '💰 A receber'], ['cobranca', `📲 Cobrança${nCob ? ` (${nCob})` : ''}`], ['contratos', '📄 Contratos'], ['entregas', '✅ Entregas']] : [['entregas', '📋 Entregas']];
   const body = cui.tab === 'contratos' ? ctList() : cui.tab === 'entregas' ? ctDeliverables() : cui.tab === 'cobranca' ? ctCobrancaView() : ctReceivables();
+  if (tabs.length < 2) return body;
   return `<div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${cui.tab === k ? 'active' : ''}" data-cttab="${k}">${l}</button>`).join('')}</div>${body}`;
 }
 
@@ -149,18 +157,90 @@ function ctList() {
   }).join('')}</ul>` : '<div class="empty"><p>Nenhum contrato.</p></div>'}</div>`;
 }
 
+function delRow(d, withContract) {
+  const c = ctById(d.contract_id); const late = d.status === 'todo' && d.due_date && d.due_date < todayISO();
+  const proofs = (d.proof || []).length;
+  return `<li class="tx ${late ? 'late' : ''}" data-delupd="${d.id}"><div class="tx-icon">${d.status === 'done' ? '✅' : late ? '🔴' : delPartial(d) ? '🌗' : isClientOb(d) ? '📥' : '🎁'}</div>
+    <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}${delQty(d)}${delPartial(d) && !(d.qty > 1) ? ' <span class="badge open">em parte</span>' : ''}</div>
+      <div class="tx-meta"><b>${esc(ctName(c))}</b>${d.sector ? ` · ${esc(d.sector)}` : ''} · ${d.owner_id ? esc(memberName(d.owner_id)) : '<span class="neg">sem responsável</span>'}${d.status === 'done' ? ` · entregue ${fmtDate(d.done_at)}` : d.due_date ? ` · ${late ? `<b class="neg">prazo ${fmtDate(d.due_date)} (atrasada)</b>` : `prazo ${fmtDate(d.due_date)}`}` : ' · <span class="neg">sem prazo</span>'}${proofs ? ` · 📎 ${proofs} prova(s)` : ''}</div>
+      ${d.notes ? `<div class="tx-meta">📝 ${esc(d.notes)}</div>` : ''}</div>
+    <div class="row-actions"><button class="btn small ${d.status === 'done' ? '' : 'primary'}" data-delupd="${d.id}">${d.status === 'done' ? 'Ver' : 'Atualizar'}</button>${withContract && canContracts() ? `<button class="btn small" data-ctopen="${d.contract_id}">Contrato</button>` : ''}</div></li>`;
+}
 function ctDeliverables() {
-  const mineOnly = !canContracts() || cui.mine;
-  const list = (state.deliverables || []).filter((d) => (!mineOnly || d.owner_id === state.me.user_id) && ctById(d.contract_id)?.status !== 'cancelled');
-  const by = {}; list.forEach((d) => (by[isClientOb(d) ? '📥 O cliente tem que entregar' : `🎁 ${d.sector || 'Sem setor'}`] ||= []).push(d));
-  const row = (d) => { const c = ctById(d.contract_id); const late = d.status === 'todo' && d.due_date && d.due_date < todayISO();
-    return `<li class="tx ${late ? 'late' : ''}"><label class="check" style="margin-right:8px"><input type="checkbox" data-deldone="${d.id}" ${d.status === 'done' ? 'checked' : ''}><span></span></label>
-      <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}</div>
-        <div class="tx-meta">${esc(ctName(c))} · ${d.owner_id ? esc(memberName(d.owner_id)) : '<span class="neg">sem responsável</span>'}${d.due_date ? ` · ${late ? '<b class="neg">' : ''}prazo ${fmtDate(d.due_date)}${late ? '</b>' : ''}` : ''}${d.status === 'done' ? ` · feito ${fmtDate(d.done_at)}` : ''}</div></div>
-      ${canContracts() ? `<button class="btn small" data-ctopen="${d.contract_id}">Contrato</button>` : ''}</li>`; };
-  return `${canContracts() ? `<div class="card"><label class="check"><input type="checkbox" id="ctMine" ${cui.mine ? 'checked' : ''}><span>Só as minhas</span></label></div>` : ''}
-  ${Object.keys(by).sort((a, b) => (a.startsWith('📥') ? 1 : 0) - (b.startsWith('📥') ? 1 : 0) || a.localeCompare(b)).map((s) => `<div class="card mt"><h2>${esc(s)}</h2><ul class="tx-list">${by[s].sort((a, b) => (a.status > b.status ? 1 : a.status < b.status ? -1 : (a.due_date || '9').localeCompare(b.due_date || '9'))).map(row).join('')}</ul></div>`).join('')
-  || '<div class="card mt"><div class="empty"><p>Nenhuma entrega.</p></div></div>'}`;
+  const mineOnly = canContracts() && cui.mine;
+  const all = (state.deliverables || []).filter((d) => ctById(d.contract_id)?.status !== 'cancelled'
+    && (canDeliveries() || d.owner_id === state.me.user_id) && (!mineOnly || d.owner_id === state.me.user_id));
+  const clients = [...new Map(all.map((d) => [d.contract_id, ctName(ctById(d.contract_id))])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  if (cui.dcli && !clients.some(([id]) => id === cui.dcli)) cui.dcli = '';
+  const list = all.filter((d) => (!cui.dcli || d.contract_id === cui.dcli) && (cui.dparty === 'cliente' ? isClientOb(d) : cui.dparty === 'all' ? true : !isClientOb(d)));
+  const t = todayISO(), wk = addDaysISO(t, 7);
+  const todo = list.filter((d) => d.status === 'todo'), done = list.filter((d) => d.status === 'done').sort((a, b) => (b.done_at || '').localeCompare(a.done_at || ''));
+  const byDue = (a, b) => (a.due_date || '9').localeCompare(b.due_date || '9');
+  const late = todo.filter((d) => d.due_date && d.due_date < t).sort(byDue), soon = todo.filter((d) => d.due_date && d.due_date >= t && d.due_date <= wk).sort(byDue);
+  const later = todo.filter((d) => d.due_date && d.due_date > wk).sort(byDue), nodate = todo.filter((d) => !d.due_date);
+  const sec = (title, l, cls = '') => (l.length ? `<div class="card mt ${cls}"><div class="card-head"><h2>${title}</h2><b>${l.length}</b></div><ul class="tx-list">${l.map((d) => delRow(d, true)).join('')}</ul></div>` : '');
+  return `<div class="grid cols-3">
+      <div class="card stat ${late.length ? 'stat-danger' : ''}"><div class="label">Atrasadas</div><div class="value ${late.length ? 'neg' : ''}">${late.length}</div><div class="sub">passaram do prazo</div></div>
+      <div class="card stat"><div class="label">Próximos 7 dias</div><div class="value">${soon.length}</div><div class="sub">${todo.length} a fazer no total</div></div>
+      <div class="card stat"><div class="label">Entregues</div><div class="value pos">${done.length}</div><div class="sub">de ${list.length}</div></div>
+    </div>
+    <div class="card mt"><div class="row-actions">
+      <label class="inline">Cliente <select id="delCli"><option value="">Todos</option>${clients.map(([id, n]) => `<option value="${id}" ${cui.dcli === id ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+      <label class="inline">Mostrar <select id="delParty"><option value="">🎁 O que a CASACOR entrega</option><option value="cliente" ${cui.dparty === 'cliente' ? 'selected' : ''}>📥 O que o cliente entrega</option><option value="all" ${cui.dparty === 'all' ? 'selected' : ''}>Tudo</option></select></label>
+      ${canContracts() ? `<label class="check"><input type="checkbox" id="ctMine" ${cui.mine ? 'checked' : ''}><span>Só as minhas</span></label>` : ''}</div></div>
+    ${sec('🔴 Atrasadas', late, 'attention')}${sec('🗓️ Vencem nos próximos 7 dias', soon)}${sec('📅 Depois', later)}${sec('❔ Sem prazo', nodate)}${sec('✅ Entregues', done.slice(0, 40))}
+    ${!list.length ? '<div class="card mt"><div class="empty"><div style="font-size:40px">📋</div><p>Nenhuma entrega.</p><p class="muted">Quando um contrato for cadastrado, as entregas da CASACOR para o cliente aparecem aqui.</p></div></div>' : ''}`;
+}
+
+/** Atualizar uma entrega: entregue / em parte (quantidade), prazo, observação e prova (foto, PDF, link). */
+function openDelUpdate(id) {
+  const d = (state.deliverables || []).find((x) => x.id === id); if (!d) return;
+  const c = ctById(d.contract_id); const q = d.qty > 1 ? d.qty : 0;
+  const st = d.status === 'done' ? 'done' : delPartial(d) ? 'part' : 'todo';
+  const links = (d.proof || []).filter((p) => p.url);
+  openModal(`<h2>📋 ${esc(d.title)}</h2>
+    <p class="muted" style="margin-top:-6px"><b>${esc(ctName(c))}</b>${d.sector ? ` · ${esc(d.sector)}` : ''} · ${isClientOb(d) ? 'o cliente entrega' : 'a CASACOR entrega'}${d.owner_id ? ` · responsável: ${esc(memberName(d.owner_id))}` : ''}${d.status === 'done' && d.done_by ? ` · marcada por ${esc(memberName(d.done_by))}` : ''}</p>
+    <div class="form-grid">
+      <label class="field full"><span>Situação</span><select name="st">
+        <option value="todo" ${st === 'todo' ? 'selected' : ''}>⏳ Ainda não entregue</option>
+        <option value="part" ${st === 'part' ? 'selected' : ''}>🌗 Entregue em parte</option>
+        <option value="done" ${st === 'done' ? 'selected' : ''}>✅ Entregue</option></select></label>
+      ${q ? `<label class="field"><span>Quantos já foram entregues (de ${q})</span><input type="number" name="qd" min="0" max="${q}" value="${d.status === 'done' ? q : d.qty_done || 0}"></label>` : ''}
+      <label class="field"><span>Prazo</span><input type="date" name="due" value="${d.due_date || ''}"></label>
+      <label class="field full"><span>Observação</span><input name="notes" value="${esc(d.notes || '')}" placeholder="ex.: 6 convites entregues na loja, faltam 4"></label>
+      <label class="field full"><span>🔗 Link da prova (post, site, drive…)</span><input name="link" type="url" placeholder="https://"></label>
+    </div>
+    <h3 class="sub-h">📎 Provas da entrega</h3>
+    <div>${(d.proof || []).some((p) => p.path) ? attachmentList((d.proof || []).filter((p) => p.path)) : ''}${links.map((p) => `<div class="small">🔗 <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a></div>`).join('')}${(d.proof || []).length ? '' : '<p class="muted small">Nenhuma ainda. Anexe foto, print ou PDF mostrando que foi entregue.</p>'}</div>
+    <label class="btn small file-btn">📷 Anexar foto / print / PDF<input type="file" name="files" accept="image/*,application/pdf" multiple hidden></label>
+    <div id="delFiles" class="muted small"></div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Fechar</button><button class="btn primary" value="save">Salvar</button></div>`,
+  async (action, fd) => {
+    if (action !== 'save') return;
+    let s = fd.get('st'); let qd = q ? Math.max(0, Math.min(q, Number(fd.get('qd')) || 0)) : 0;
+    if (q && s === 'todo' && qd > 0) s = qd >= q ? 'done' : 'part';
+    if (q && s === 'part' && qd >= q) s = 'done';
+    if (q && s === 'done') qd = q;
+    if (q && s === 'part' && !qd) { toast('Diga quantos já foram entregues'); return false; }
+    const files = [...(modalForm.querySelector('input[name=files]')?.files || [])];
+    const link = String(fd.get('link') || '').trim();
+    const add = files.length ? await uploadFiles(files, `entregas/${d.id}`, 'comprovante') : [];
+    if (link) add.push({ url: link, by: state.me.user_id, at: new Date().toISOString() });
+    const row = { status: s === 'done' ? 'done' : 'todo', qty_done: s === 'todo' ? 0 : qd, due_date: fd.get('due') || null, notes: String(fd.get('notes') || '').trim(),
+      done_at: s === 'done' ? (d.status === 'done' ? d.done_at : todayISO()) : null, done_by: s === 'todo' ? null : state.me.user_id };
+    if (add.length) row.proof = [...(d.proof || []), ...add];
+    await api.update('deliverables', `id=eq.${d.id}`, row);
+    toast(s === 'done' ? '✅ Entrega marcada como feita' : s === 'part' ? '🌗 Entrega em parte registrada' : 'Entrega atualizada');
+    await loadAll({ quiet: true }); render();
+  }, () => {
+    bindAttachments(modalForm);
+    modalForm.querySelector('input[name=files]')?.addEventListener('change', (e) => { $('#delFiles').textContent = [...e.target.files].map((f) => '📎 ' + f.name).join(' · '); });
+  });
+}
+
+/** Avisa no celular o responsável pelas entregas novas (função "avisos" do Supabase). */
+async function notifyNewDeliverables() {
+  try { const token = await api.token(); await fetch(fnUrl('novas=1'), { method: 'POST', headers: { apikey: cfg().key, Authorization: `Bearer ${token}` } }); } catch { /* sem aviso: segue */ }
 }
 
 /* ---------- Novo / editar contrato ---------- */
@@ -274,7 +354,7 @@ function openContract(id) {
     <button type="button" class="btn small" id="rcvAdd">+ parcela</button>` : ''}
     <h3 class="sub-h">🎁 Benefícios do cliente — o que a CASACOR entrega</h3>
     <ul class="tx-list">${dels.map((d) => `<li class="tx"><label class="check" style="margin-right:8px"><input type="checkbox" data-deldone="${d.id}" ${d.status === 'done' ? 'checked' : ''}><span></span></label>
-      <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}</div>
+      <div class="tx-main"><div class="tx-title" ${d.status === 'done' ? 'style="text-decoration:line-through;opacity:.6"' : ''}>${esc(d.title)}${delQty(d)}${(d.proof || []).length ? ' 📎' : ''}</div>
       <div class="tx-meta">${esc(d.sector || 'sem setor')} · ${d.owner_id ? esc(memberName(d.owner_id)) : '<span class="neg">sem responsável</span>'}${d.due_date ? ` · prazo ${fmtDate(d.due_date)}` : ' · <span class="neg">sem prazo</span>'}</div></div>
       ${canContracts() ? `<button type="button" class="btn small" data-deledit="${d.id}">Editar</button>` : ''}</li>`).join('') || '<li class="muted">Nenhuma entrega.</li>'}</ul>
     ${canContracts() ? '<button type="button" class="btn small" id="delAdd">+ entrega da CASACOR</button>' : ''}
@@ -311,7 +391,8 @@ function openContract(id) {
   });
 }
 async function setDelDone(id, done) {
-  await api.update('deliverables', `id=eq.${id}`, { status: done ? 'done' : 'todo', done_at: done ? todayISO() : null });
+  const d = (state.deliverables || []).find((x) => x.id === id);
+  await api.update('deliverables', `id=eq.${id}`, { status: done ? 'done' : 'todo', done_at: done ? todayISO() : null, done_by: done ? state.me.user_id : null, ...(d?.qty > 1 ? { qty_done: done ? d.qty : 0 } : {}) });
   toast(done ? 'Entrega feita ✅' : 'Entrega voltou para "a fazer"');
 }
 
@@ -370,6 +451,7 @@ function openDelForm(c, d, party0) {
       <label class="field"><span>Setor</span><input name="sector" list="ctSectors2" value="${esc(d?.sector || '')}"></label>
       <label class="field"><span>Responsável</span><select name="owner"><option value="">—</option>${team.map((m) => `<option value="${m.user_id}" ${d?.owner_id === m.user_id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select></label>
       <label class="field"><span>Prazo</span><input type="date" name="due" value="${d?.due_date || ''}"></label>
+      <label class="field"><span>Quantidade <small class="muted">(ex.: 10 convites)</small></span><input type="number" name="qty" min="1" value="${d?.qty || ''}"></label>
       <label class="field full"><span>Observação</span><input name="notes" value="${esc(d?.notes || '')}"></label>
     </div>
     <datalist id="ctSectors2">${ctSectors().map((s) => `<option value="${esc(s)}">`).join('')}</datalist>
@@ -377,9 +459,9 @@ function openDelForm(c, d, party0) {
   async (action, fd) => {
     if (action === 'del') { if (!confirm('Excluir esta entrega?')) return false; await api.remove('deliverables', `id=eq.${d.id}`); }
     else {
-      const row = { title: fd.get('title').trim(), sector: fd.get('sector').trim(), owner_id: fd.get('owner') || null, due_date: fd.get('due') || null, notes: fd.get('notes').trim() };
+      const row = { title: fd.get('title').trim(), sector: fd.get('sector').trim(), owner_id: fd.get('owner') || null, due_date: fd.get('due') || null, notes: fd.get('notes').trim(), qty: Number(fd.get('qty')) > 1 ? Number(fd.get('qty')) : null };
       if (!row.title) { toast('Diga o que é a entrega'); return false; }
-      if (d) await api.update('deliverables', `id=eq.${d.id}`, row); else await api.insert('deliverables', { contract_id: c.id, party, ...row });
+      if (d) await api.update('deliverables', `id=eq.${d.id}`, row); else { await api.insert('deliverables', { contract_id: c.id, party, ...row }); if (row.owner_id) notifyNewDeliverables(); }
     }
     await loadAll({ quiet: true }); render(); setTimeout(() => openContract(c.id), 0);
   });
@@ -394,6 +476,9 @@ function bindContratos(v) {
   $('#ctXls', v)?.addEventListener('click', exportContractsXlsx);
   $('#ctEd', v)?.addEventListener('change', (e) => { cui.edition = e.target.value; render(); });
   $('#ctMine', v)?.addEventListener('change', (e) => { cui.mine = e.target.checked; render(); });
+  $('#delCli', v)?.addEventListener('change', (e) => { cui.dcli = e.target.value; render(); });
+  $('#delParty', v)?.addEventListener('change', (e) => { cui.dparty = e.target.value; render(); });
+  $$('li[data-delupd]', v).forEach((el) => el.addEventListener('click', (e) => { const b = e.target.closest('[data-ctopen]'); if (b) return; openDelUpdate(el.dataset.delupd); }));
   $$('[data-ctopen]', v).forEach((el) => el.addEventListener('click', (e) => { if (e.target.closest('input,label')) return; openContract(el.dataset.ctopen); }));
   $$('[data-deldone]', v).forEach((cb) => cb.addEventListener('change', async () => { try { await setDelDone(cb.dataset.deldone, cb.checked); } catch (e) { toast(e.message); } await loadAll({ quiet: true }); render(); }));
 }
@@ -419,7 +504,7 @@ function normContract(j) {
     total: num(j.valor_total), pay_info: String(j.pagamento || '').trim(), signed_date: date(j.data_assinatura), signed_both: !!j.assinado_pelas_duas_partes,
     notes: [j.observacoes, ...(Array.isArray(j.pontos_de_atencao) ? j.pontos_de_atencao.map((x) => '⚠️ ' + x) : [])].filter(Boolean).join('\n'),
     parcelas: (j.parcelas || []).map((p) => ({ cents: num(p.valor), due: date(p.vencimento) })).filter((p) => p.cents > 0 && p.due),
-    casacor: (j.entregas_casacor || []).map((d) => ({ title: String(d.o_que || '').trim(), sector: String(d.setor || '').trim(), due: date(d.prazo) })).filter((d) => d.title),
+    casacor: (j.entregas_casacor || []).map((d) => ({ title: String(d.o_que || '').trim(), sector: String(d.setor || '').trim(), due: date(d.prazo), qty: Number(d.quantidade) > 1 ? Math.round(Number(d.quantidade)) : null })).filter((d) => d.title),
     cliente: (j.obrigacoes_cliente || []).map((d) => ({ title: String(d.o_que || '').trim(), sector: String(d.setor || '').trim(), due: date(d.prazo) })).filter((d) => d.title),
     resumo: String(j.resumo || ''), atencao: Array.isArray(j.pontos_de_atencao) ? j.pontos_de_atencao : [],
   };
@@ -434,8 +519,8 @@ async function saveReadContract(x, pageFiles = [], owner = '') {
     total: x.total / 100, pay_info: x.pay_info, signed_date: x.signed_date, signed_both: x.signed_both, notes: x.notes, attachments });
   if (x.parcelas.length) await api.insert('receivables', x.parcelas.map((p, i) => ({ ...U, contract_id: id, n: i + 1, amount: p.cents / 100, due_date: p.due })));
   const dl = [...x.casacor.map((d) => ({ party: 'casacor', ...d })), ...x.cliente.map((d) => ({ party: 'cliente', ...d }))]
-    .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null, owner_id: d.party === 'casacor' && owner ? owner : null }));
-  if (dl.length) await api.insert('deliverables', dl);
+    .map((d) => ({ ...U, contract_id: id, party: d.party, title: d.title, sector: d.sector, due_date: d.due || null, qty: d.qty || null, owner_id: d.party === 'casacor' && owner ? owner : null }));
+  if (dl.length) { await api.insert('deliverables', dl); if (owner && x.casacor.length) notifyNewDeliverables(); }
   if (unit && unit !== state.unit) { state.unit = unit; applyUnit(); }
   toast('📄 Contrato cadastrado ✅ — confira a Conferência'); await loadAll({ quiet: true }); render(); setTimeout(() => openContract(id), 0);
 }
@@ -443,9 +528,9 @@ const CT_OWNER_KEY = 'ct_entregas_resp';
 function ownerPick() {
   let last = ''; try { last = localStorage.getItem(CT_OWNER_KEY) || ''; } catch {}
   const team = state.members.filter((m) => !['pending', 'blocked', 'gate'].includes(m.role));
-  if (!team.some((m) => m.user_id === last)) last = '';
+  if (!team.some((m) => m.user_id === last)) last = team.find((m) => m.can_deliveries && m.role !== 'admin')?.user_id || '';
   return `<label class="field full"><span>🎁 Responsável pelas entregas da CASACOR</span><select name="ct_owner"><option value="">— escolher depois —</option>${team.map((m) => `<option value="${m.user_id}" ${m.user_id === last ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
-    <small class="muted">Todas as entregas (benefícios do cliente) já vão para essa pessoa. Depois dá para trocar item por item em Editar.</small></label>`;
+    <small class="muted">Todas as entregas (benefícios do cliente) já vão para essa pessoa, com aviso no celular dela. Depois dá para trocar item por item em Editar.</small></label>`;
 }
 function ownerSaved(v) { try { localStorage.setItem(CT_OWNER_KEY, v || ''); } catch {} return v || ''; }
 /** Resumo detalhado do contrato lido, para conferir antes de cadastrar. */
@@ -457,7 +542,7 @@ function readPreview(x) {
       <dt>Valor</dt><dd><b>${money(x.total)}</b>${x.pay_info ? ` · ${esc(x.pay_info)}` : ''}</dd>
       ${x.contact || x.phone || x.email ? `<dt>Contato</dt><dd>${esc([x.contact, x.phone, x.email].filter(Boolean).join(' · '))}</dd>` : ''}</dl>
     <h3 class="sub-h">💰 Datas de pagamento</h3>${li(x.parcelas, (p, i) => `<li>${i + 1}ª: <b>${money(p.cents)}</b> em ${fmtDate(p.due)}</li>`)}
-    <h3 class="sub-h">🎁 Benefícios do cliente — o que a CASACOR entrega</h3>${li(x.casacor, (d) => `<li>${esc(d.title)}${d.sector ? ` <span class="muted">· ${esc(d.sector)}</span>` : ''}${d.due ? ` · até ${fmtDate(d.due)}` : ''}</li>`)}
+    <h3 class="sub-h">🎁 Benefícios do cliente — o que a CASACOR entrega</h3>${li(x.casacor, (d) => `<li>${esc(d.title)}${d.qty ? ` <b>(${d.qty})</b>` : ''}${d.sector ? ` <span class="muted">· ${esc(d.sector)}</span>` : ''}${d.due ? ` · até ${fmtDate(d.due)}` : ''}</li>`)}
     <h3 class="sub-h">📥 O que o cliente tem que entregar</h3>${li(x.cliente, (d) => `<li>${esc(d.title)}${d.due ? ` · até ${fmtDate(d.due)}` : ''}</li>`)}
     ${x.atencao.length ? `<h3 class="sub-h">⚠️ Pontos de atenção</h3>${li(x.atencao, (t) => `<li>${esc(t)}</li>`)}` : ''}`;
 }
