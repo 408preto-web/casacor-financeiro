@@ -79,7 +79,7 @@ function delivNotice(m: any, u: string, dv: any, today: string): string {
 }
 
 /** Mensagens do dia para uma pessoa (pela função e pelas franquias dela). */
-function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string, ob: any = null, dv: any = null) {
+function noticesFor(m: any, bills: any[], units: any[], employees: any[], today: string, ob: any = null, dv: any = null, skips: any[] = []) {
   const out: string[] = [];
   const myUnits: string[] = Array.isArray(m.units) && m.units.length ? m.units : ['ce'];
   const uname = (c: string) => units.find((u) => u.code === c)?.name || c;
@@ -111,6 +111,8 @@ function noticesFor(m: any, bills: any[], units: any[], employees: any[], today:
       const monthly = employees.filter((e) => (e.unit || 'ce') === u && e.pay_type === 'monthly' && e.status === 'active' && e.admission_date <= ref
         && !(t === 'M30' && pct(e) >= 100) && !(t === 'M15' && pct(e) <= 0));
       const done = new Set(bills.filter((b) => (b.payroll_ref || '').endsWith(`:${t}:${ref}`)).map((b) => b.payroll_ref.split(':')[0]));
+      // "Não recebe nesta data" (férias, afastamento…) marcado na folha
+      skips.filter((s: any) => String(s.ref || '').endsWith(`:${t}:${ref}`)).forEach((s: any) => done.add(String(s.ref).split(':')[0]));
       const missing = monthly.filter((e) => !done.has(e.id));
       if (missing.length) out.push(`${tag}folha do dia ${t === 'M15' ? '15' : '30'} ainda não gerada (${missing.length} funcionário(s))`);
     }
@@ -192,10 +194,13 @@ Deno.serve(async (req) => {
     ]);
     if (!d1.error && !c1.error) dv = { items: d1.data, contracts: c1.data };
   } catch { dv = null; }
+  // Folha: quem foi marcado como "não recebe nesta data" (se a tabela existir)
+  let skips: any[] = [];
+  try { const r = await db.from('payroll_skips').select('ref'); if (!r.error) skips = r.data || []; } catch { skips = []; }
   let sent = 0;
   for (const m of members || []) {
     const mySubs = (subs || []).filter((s: any) => s.user_id === m.user_id); if (!mySubs.length) continue;
-    const lines = noticesFor(m, bills || [], units || [], employees || [], today, ob, dv); if (!lines.length) continue;
+    const lines = noticesFor(m, bills || [], units || [], employees || [], today, ob, dv, skips); if (!lines.length) continue;
     for (const s of mySubs) if (await send(cfg, s, { title: 'CASACOR — avisos de hoje', body: lines.join('\n'), url: './' })) sent++;
   }
   return json({ ok: true, sent });

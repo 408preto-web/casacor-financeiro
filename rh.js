@@ -40,6 +40,8 @@ async function loadRH() {
       api.select('hr_events', 'select=*&order=date.desc'),
     ]);
     state.employees = emps; state.hrEvents = evs; state.rhMissing = false;
+    // "Não recebe nesta data" (férias, afastamento…): banco sem a tabela ainda → lista vazia
+    state.paySkips = await api.select('payroll_skips', 'select=*').catch(() => null);
     await loadForecast(); // contratações previstas (rh-previsao.js)
   } catch (e) {
     if (/não foi configurado/.test(e.message)) state.rhMissing = true; else throw e;
@@ -137,7 +139,7 @@ function payrollReminders() {
   for (let i = -5; i <= 5; i++) { const d = addDaysISO(today, i); if (wds.has(new Date(d + 'T12:00').getDay())) cands.push(['W', d]); }
   return cands.map(([type, date]) => ({ type, date, n: dateDiffDays(today, date) }))
     .filter((c) => c.n >= -5 && c.n <= 5)
-    .map((c) => { const rows = payrollRows(c.type, c.date).filter((r) => !r.done && r.total > 0); return { ...c, count: rows.length, total: rows.reduce((s, r) => s + r.total, 0) }; })
+    .map((c) => { const rows = payrollRows(c.type, c.date).filter((r) => !r.done && !r.skip && r.total > 0 && r.emp.status === 'active'); /* desligado: a rescisão é à parte, não fica cobrando */ return { ...c, count: rows.length, total: rows.reduce((s, r) => s + r.total, 0) }; })
     .filter((c) => c.count)
     .sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -178,12 +180,14 @@ function payrollRows(type, refDate) {
   // conta já gerada pela folha (uma cancelada não conta: dá para gerar de novo)
   const genBill = (ref) => state.bills.find((b) => b.payroll_ref === ref && b.status !== 'cancelled');
   const genAll = (ref) => state.bills.filter((b) => b.status !== 'cancelled' && (b.payroll_ref === ref || String(b.payroll_ref || '').startsWith(ref + '#')));
+  // desligado só aparece no pagamento do período em que saiu (dia 15: 1 a 15 · dia 30: 16 ao fim · semana: os 7 dias)
+  const payStart = isWeekly ? from : type === 'M15' ? `${ym}-01` : `${ym}-16`;
   const pct = (e) => Number(e.first_pay_percent);
   const hasEvents = (e) => state.hrEvents.some((x) => x.employee_id === e.id && x.date >= from && x.date <= to && toCents(x.amount) !== 0);
   const notThisDate = (e) => !isWeekly && ((type === 'M30' && pct(e) >= 100 && !hasEvents(e)) || (type === 'M15' && pct(e) <= 0));
   return state.employees
     .filter((e) => (isWeekly ? e.pay_type === 'weekly' : e.pay_type === 'monthly') && e.admission_date <= refDate &&
-      (e.status === 'active' || (e.termination_date && e.termination_date >= from)) && !notThisDate(e))
+      (e.status === 'active' || (e.termination_date && e.termination_date >= payStart)) && !notThisDate(e))
     .map((e) => {
       const salary = empCents(e);
       const firstPart = Math.round((salary * Number(e.first_pay_percent)) / 100);
@@ -204,7 +208,8 @@ function payrollRows(type, refDate) {
       const va = Math.round(toCents(e.va_daily || 0) * vaDays), vt = Math.round(toCents(e.vt_daily || 0) * vtDays);
       const bill = genBill(ref); const linked = bill ? genAll(ref) : [];
       const paidSum = linked.reduce((s, b) => s + (b.status === 'paid' && b.paidCents != null ? b.paidCents : b.cents), 0);
-      return { emp: e, base, events, adj, days, vaDays, vtDays, fullDays, absent, va, vt, total: Math.max(0, base + va + vt + adj), ref, bill, linked, paidSum, done: !!bill };
+      const skip = !bill ? (state.paySkips || []).find((s) => s.ref === ref) || null : null;
+      return { emp: e, base, events, adj, days, vaDays, vtDays, fullDays, absent, va, vt, total: Math.max(0, base + va + vt + adj), ref, bill, linked, paidSum, done: !!bill, skip };
     });
 }
 
@@ -323,7 +328,7 @@ function rhFolha() {
   }
   const date = payDateFor(p.type, p.month, p.week);
   const rows = payrollRows(p.type, date);
-  const pending = rows.filter((r) => !r.done && r.total > 0);
+  const pending = rows.filter((r) => !r.done && !r.skip && r.total > 0);
   const tot = pending.reduce((s, r) => s + r.total, 0);
   const label = { M15: 'Mensalistas — dia 15 (1ª parte)', M30: 'Mensalistas — dia 30 (fechamento do mês)', W: 'Semanalistas — pagamento da semana' };
   // Quem é desse tipo mas não entra porque a admissão está depois da data do pagamento (ex.: cadastrado com a data de hoje)
@@ -344,9 +349,9 @@ function rhFolha() {
   </div>
   <div class="card mt">
     ${rows.length ? `<table class="pay-table"><thead><tr><th></th><th>Funcionário</th><th>Salário</th><th>VA + VT</th><th>Ajustes</th><th>A pagar</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="${r.done ? 'done' : ''}">
+      ${rows.map((r) => r.skip ? skipRow(r) : `<tr class="${r.done ? 'done' : ''}">
         <td>${r.done ? '✅' : `<input type="checkbox" data-payrow="${r.emp.id}" ${r.total > 0 ? 'checked' : ''}>`}</td>
-        <td><b>${esc(r.emp.name)}</b>${r.done ? '' : `<br><button type="button" class="link-btn small" data-paylink="${r.emp.id}">já paguei como conta comum</button>`}<div class="tx-meta">${esc(r.emp.job_title || '')}${r.emp.pix_key ? ' · Pix' : r.emp.bank_info ? ' · transferência' : ' · <span class="neg">sem Pix/conta</span>'}</div></td>
+        <td><b>${esc(r.emp.name)}</b>${r.done ? '' : `<br><button type="button" class="link-btn small" data-paylink="${r.emp.id}">já paguei como conta comum</button>${state.paySkips ? ` · <button type="button" class="link-btn small" data-payskip="${r.ref}">⏭️ não recebe nesta data</button>` : ''}`}<div class="tx-meta">${esc(r.emp.job_title || '')}${r.emp.pix_key ? ' · Pix' : r.emp.bank_info ? ' · transferência' : ' · <span class="neg">sem Pix/conta</span>'}</div></td>
         <td>${money(r.base)}</td>
         <td>${!r.done && (Number(r.emp.va_daily) || Number(r.emp.vt_daily)) ? `<b>${money(r.va + r.vt)}</b><div class="days-edit">
             ${Number(r.emp.va_daily) ? `<label>VA <input type="number" class="days-in" min="0" max="31" inputmode="numeric" data-daysref="${r.ref}" data-dayskind="va" value="${r.vaDays}"> dias</label>` : ''}
@@ -364,6 +369,39 @@ function rhFolha() {
 }
 
 /* ---------- Eventos da tela ---------- */
+/* ---------- "Não recebe nesta data" (férias, afastamento…) ---------- */
+const SKIP_REASONS = { ferias: '🏖️ férias', afastamento: '🩺 afastamento', outro: '📝 outro motivo' };
+function skipRow(r) {
+  const s = r.skip;
+  return `<tr class="done skip"><td>⏭️</td><td><b>${esc(r.emp.name)}</b><div class="tx-meta">${esc(r.emp.job_title || '')}</div></td>
+    <td colspan="3"><span class="muted">Não recebe nesta data · <b>${SKIP_REASONS[s.reason] || esc(s.reason)}</b>${s.note ? ` — ${esc(s.note)}` : ''}${s.created_by ? ` · marcado por ${esc(memberName(s.created_by))}` : ''}</span></td>
+    <td><button type="button" class="link-btn" data-payunskip="${esc(r.ref)}">desfazer</button></td></tr>`;
+}
+function openPaySkip(ref) {
+  const p = rhui.pay; const date = payDateFor(p.type, p.month, p.week);
+  const r = payrollRows(p.type, date).find((x) => x.ref === ref); if (!r) return;
+  const lbl = { M15: 'do dia 15', M30: 'do dia 30', W: 'da semana' }[p.type];
+  openModal(`<h2>⏭️ ${esc(r.emp.name)} não recebe nesta data</h2>
+    <p class="muted" style="margin-top:-6px">Pagamento ${lbl} (${fmtDate(date)}). Não gera conta e o aviso "folha ainda não gerada" para de cobrar. Dá para desfazer.</p>
+    <div class="form-grid">
+      <label class="field full"><span>Motivo</span><select name="reason">${Object.entries(SKIP_REASONS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+      <label class="field full"><span>Observação</span><input name="note" placeholder="ex.: férias de 21/12 a 19/01, já pagas"></label>
+    </div>
+    <div class="modal-actions"><span class="spacer"></span><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="save">Confirmar</button></div>`,
+  async (action, fd) => {
+    if (action !== 'save') return;
+    const row = { ref, employee_id: r.emp.id, reason: fd.get('reason'), note: String(fd.get('note') || '').trim(), ...(r.emp.unit ? { unit: r.emp.unit } : {}) };
+    await api.insert('payroll_skips', row);
+    toast(`⏭️ ${r.emp.name.split(' ')[0]} não recebe em ${fmtDate(date)}`);
+    await loadAll({ quiet: true }); render();
+  });
+}
+async function unskipPay(ref) {
+  if (!confirm('Voltar esta pessoa para a lista da folha (para gerar o pagamento)?')) return;
+  try { await api.remove('payroll_skips', `ref=eq.${encodeURIComponent(ref)}`); toast('Voltou para a folha'); } catch (e) { toast(e.message); }
+  await loadAll({ quiet: true }); render();
+}
+
 function bindRH(v) {
   $$('[data-rhtab]', v).forEach((b) => b.addEventListener('click', () => { rhui.tab = b.dataset.rhtab; render(); }));
   $$('[data-emp]', v).forEach((el) => el.addEventListener('click', () => openEmployee(el.dataset.emp)));
@@ -386,6 +424,8 @@ function bindRH(v) {
   $$('[data-openbill]', v).forEach((b) => b.addEventListener('click', () => openBill(b.dataset.openbill)));
   $$('[data-paylink]', v).forEach((b) => b.addEventListener('click', () => openPayLink(b.dataset.paylink)));
   $$('[data-payunlink]', v).forEach((b) => b.addEventListener('click', () => unlinkPay(b.dataset.payunlink)));
+  $$('[data-payskip]', v).forEach((b) => b.addEventListener('click', () => openPaySkip(b.dataset.payskip)));
+  $$('[data-payunskip]', v).forEach((b) => b.addEventListener('click', () => unskipPay(b.dataset.payunskip)));
   // digitou um valor: já marca a pessoa para gerar (e libera o botão)
   const genBtn = () => { const b = $('#genPay', v); if (b) b.disabled = !$$('[data-payrow]:checked', v).length; };
   $$('[data-payval]', v).forEach((inp) => inp.addEventListener('input', () => {
